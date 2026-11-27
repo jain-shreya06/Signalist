@@ -1,0 +1,22 @@
+# Task 10E — SELL Execution Engine
+
+This phase adds a dependency-injected SELL-only orchestration service. Task 10I subsequently added authenticated `POST /api/orders/sell`; this document describes the SELL service and does not add a frontend flow or real-money integration. `createPersistedSellExecutionService` binds the existing Task 10H idempotency and transaction services, 10G lifecycle, 10F persistence services, and the supplied Task 10C eligibility service.
+
+## Execution contract
+
+- The service validates authenticated user identity, idempotency key, and the canonical 10B MARKET request at its boundary; it accepts only SELL requests. Caller-supplied prices, proceeds, quote evidence, positions, portfolio balances, order/trade identifiers, and lifecycle states are not accepted.
+- A persistent user-scoped idempotency claim is required before quote evaluation. Completed and rejected results replay without re-evaluating or mutating; in-progress claims remain blocked; altered same-key requests conflict. Abandoned claims are never released or taken over automatically.
+- Task 10C eligibility is acquired before transaction setup. After persistence-index preparation, SELL calls the same eligibility service's `revalidateSession` on that exact in-process verified result, immediately before starting the transaction. This obtains a fresh exchange-calendar resolution for the request's exchange/current instant and rechecks the same quote's timestamps and configured age; it neither fetches nor substitutes a quote. The refreshed verified result is passed into the transaction, where lifecycle checks recheck quote age and captured session bounds. The execution price is the verified real-time INR LTP; no provider or calendar call occurs in the transaction callback.
+- Gross sale proceeds use the shared BigInt-backed integer-paise calculation. Existing position persistence performs user/exchange/symbol-scoped lookup, proportional cost-basis reduction, conditional quantity checks, compare-and-set updates, and exact full-exit deletion.
+
+## Atomicity and rejection behavior
+
+The service does not initialize a missing portfolio or credit the starting balance. One MongoDB session coordinates PENDING Order creation, position reduction, conditional available-cash credit, the full-fill Order/Trade transition, and idempotency completion. No sequential financial-write fallback exists.
+
+Missing/insufficient positions, unavailable portfolios, overflow, and ineligible requests are terminal rejections without successful Trades or financial mutations. If lifecycle/index preparation or transaction preflight fails before the rejection transaction callback starts, the service uses the existing conditional `markRejected` operation to terminally finalize only the idempotency claim; it creates no Order and makes no financial mutation. If that finalization cannot be confirmed, the service returns a persistence failure and does not release the claim. If conditional proceeds credit fails after a position CAS, the financial transaction is aborted first; only then may a separate transaction persist the rejection. Persistence/CAS failures after a transaction callback starts abort and leave the claim in progress. Unknown commit outcomes after callback execution are never finalized by the fallback and remain explicitly unknown.
+
+## Runtime limitations
+
+The transaction boundary still requires its explicit runtime gate and verified replica-set/sharded capability. No live deployment topology, transaction behavior, or deployed index state was checked. The test suite uses injected persistence and an in-memory transaction wrapper; it validates orchestration and rollback behavior, not MongoDB cross-instance concurrency guarantees.
+
+Task 10I wires authenticated BUY and SELL routes into the default app. Its default market-data entitlement and exchange calendar remain unverified/unavailable and fail closed, so those routes cannot establish executable real-time NSE/BSE coverage from the default composition. Calendar resolution occurs immediately before the transaction, outside its retryable callback; it is not atomic with the transaction or commit, leaving a time-of-check/time-of-use interval in which the session may change. No production readiness or real-time coverage is claimed.

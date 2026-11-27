@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "tests": [
+    {
+      "path": "tests/integration/portfolio-initialization.integration.test.ts",
+      "sha256": "f0a96375646b7165f046ffe722817c5e7c2e8ca6b2d542b66a052e1e714539dd"
+    },
+    {
+      "path": "tests/integration/portfolio-auth-http.integration.test.ts",
+      "sha256": "3ae3f97db84c770c69bd744f1c3c4028c99624c4ee9ced157afc4d5b714021ed"
+    },
+    {
+      "path": "tests/integration/trading-transactions.integration.test.ts",
+      "sha256": "6a2914032a4097e93234a3eabe35478143bbf6649c90ae14bd863c227fb7b40c"
+    }
+  ],
+  "supportFiles": [
+    {
+      "path": "scripts/test-db.mjs",
+      "sha256": "bf7b4c4180101b9474a20207c95b7c2b03f5e609caf33ae0d6148e623564594f"
+    },
+    {
+      "path": "server/src/test-database-config.ts",
+      "sha256": "dd90476be5aed2b802086aff6f1a344523c66521e87704450740dcaa40b4d362"
+    },
+    {
+      "path": "server/src/test-database-readiness.ts",
+      "sha256": "b80ecbf5045913ea522155032a11e3bbde42c497f4bd927b59002ddf4bbc8d5f"
+    },
+    {
+      "path": "server/src/test-database.ts",
+      "sha256": "2993e9bf7d34949be2b9fd6c9235e98f1f13a655bbf5bf49b96e474daa23ad87"
+    }
+  ]
+}

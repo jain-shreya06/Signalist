@@ -1,131 +1,72 @@
-<div align="center">
-  
+# Signalist
 
-  <div>
-    <img src="https://img.shields.io/badge/-Next.js-black?style=for-the-badge&logoColor=white&logo=next.js&color=black"/>
-    <img src="https://img.shields.io/badge/-Better Auth-black?style=for-the-badge&logoColor=white&logo=betterauth&color=black"/>
-<img src="https://img.shields.io/badge/-Shadcn-black?style=for-the-badge&logoColor=white&logo=shadcnui&color=black"/>
-<img src="https://img.shields.io/badge/-Inngest-black?style=for-the-badge&logoColor=white&logo=inngest&color=black"/><br/>
+Signalist is an early-stage, paper-trading platform for Indian equities on NSE and BSE. It uses INR and whole-share quantities; it does not route orders to brokers or execute real-money trades.
 
-<img src="https://img.shields.io/badge/-MongoDB-black?style=for-the-badge&logoColor=white&logo=mongodb&color=00A35C"/>
-<img src="https://img.shields.io/badge/-CodeRabbit-black?style=for-the-badge&logoColor=white&logo=coderabbit&color=9146FF"/>
-<img src="https://img.shields.io/badge/-TailwindCSS-black?style=for-the-badge&logoColor=white&logo=tailwindcss&color=38B2AC"/>
-<img src="https://img.shields.io/badge/-TypeScript-black?style=for-the-badge&logoColor=white&logo=typescript&color=3178C6"/>
+## Active application
 
-  </div>
+The current application is a React + Vite + TypeScript client in `client/` and an Express + TypeScript API in `server/`. The API uses Mongoose and MongoDB for persistence and Better Auth for email/password accounts and sessions. The Vite dev server proxies `/api` requests to the API server.
 
-  <h3 align="center">Stock Market App — Alerts, Charts, AI Insights</h3>
+The active client currently provides:
 
-   
-</div>
+- Account sign-up, sign-in, session-protected pages, account details, and sign-out.
+- A virtual portfolio cash summary. New portfolios start with ₹10,00,000; initializing an existing portfolio does not credit the starting balance again.
+- NSE/BSE instrument selection with quote and historical-data views, including unavailable/error states.
 
+The server also contains portfolio and market-data APIs plus BUY/SELL execution services and order APIs. The client does **not** currently provide a BUY/SELL form, holdings view, or order/trade history view.
 
-## <a name="introduction">✨ Introduction</a>
+## Market-data and trading limitations
 
-AI-powered modern stock market app built with Next.js, Shadcn, Better Auth, and Inngest! Track real-time prices, set personalized alerts, explore company insights, and manage watchlists. The admin dashboard allows managing stocks, publishing news, and monitoring user activity, while event-driven workflows power automated alerts, AI-driven daily digests, earnings notifications, and sentiment analysis—perfect for devs who want a dynamic, real-time financial platform.
-</a>
+- The active API defaults to an unavailable market-data provider and fails closed with an unverified-entitlement result. A Finnhub adapter exists, but it is not wired as the default provider. Provider entitlement and real-time NSE/BSE coverage have not been verified; do not treat displayed unavailability as a working live feed.
+- The execution APIs require eligible, verified quote evidence and MongoDB transaction support. Transaction use is explicitly disabled by default and requires `MONGODB_TRANSACTIONS_ENABLED=true` plus a compatible database topology. Real transaction, rollback, and concurrency guarantees have not been verified against a local replica set.
+- Reconciliation is dry-run only. There is no cash ledger and no automatic financial repair or idempotency-claim recovery.
+- This project is not production-ready. Local tests and mocked provider/persistence tests do not establish live market-data access or real MongoDB transaction behavior.
 
-## <a name="tech-stack">⚙️ Tech Stack</a>
+## Prerequisites
 
-- **[Better Auth](https://www.better-auth.com/)** is a framework-agnostic authentication and authorization library for TypeScript. It provides built-in support for email/password login, social sign-on (Google, GitHub, Apple, and more), and multi-factor authentication, simplifying user authentication and account management.
+- Node.js `^20.19.0` or `>=22.12.0` (required by the installed Vite version) and npm.
+- A MongoDB instance reachable at the URI you configure. A local MongoDB service is suitable for development of authentication and portfolio views; transaction-dependent execution requires a transaction-capable topology.
 
-- **[CodeRabbit](https://jsm.dev/stocks-coderabbit)** is an AI-powered code review assistant that integrates with GitHub. It helps developers catch bugs, enforce best practices, and maintain consistent code quality across pull requests, reducing manual review effort and speeding up the development workflow.
+## Local setup
 
+From the repository root, install the workspace dependencies and copy the example environment file:
 
-- **[Finnhub](https://finnhub.io/)** is a real-time financial data API that provides stock, forex, and cryptocurrency market data. It offers developers access to fundamental data, economic indicators, and news, making it useful for building trading apps, dashboards, and financial analysis tools.
-
-- **[Inngest](https://jsm.dev/stocks-inngest)** is a platform for event-driven workflows and background jobs. It allows developers to build reliable, scalable automated processes such as real-time alerts, notifications, and AI-powered workflows.
-
-- **[MongoDB](https://www.mongodb.com/)** is a flexible, high-performance NoSQL database. It stores data in JSON-like documents, supports dynamic schemas, and provides robust features for scalability, replication, and querying.
-
-- **[Nodemailer](https://nodemailer.com/)** is a Node.js library for sending emails easily. It supports various transport methods such as SMTP, OAuth2, and third-party services, making it a reliable tool for handling transactional emails, notifications, and contact forms in applications.
-
-- **[Next.js](https://nextjs.org/docs)** is a powerful React framework for building full-stack web applications. It provides server-side rendering, static site generation, and API routes, allowing developers to create optimized and scalable apps quickly.
-
-- **[Shadcn](https://ui.shadcn.com/docs)** is an open-source library of fully customizable, accessible React components. It helps teams rapidly build consistent, visually appealing UIs while allowing full control over design and layout.
-
-- **[TailwindCSS](https://tailwindcss.com/)** is a utility-first CSS framework that allows developers to build custom, responsive designs quickly without leaving their HTML. It provides pre-defined classes for layout, typography, colors, and more.
-
-- **[TypeScript](https://www.typescriptlang.org/)** is a statically typed superset of JavaScript that improves code quality, tooling, and error detection. It is ideal for building large-scale applications and enhances maintainability.
-
-## <a name="features">🔋 Features</a>
-
-👉 **Stock Dashboard**: Track real-time stock prices with interactive line and candlestick charts, including historical data, and filter stocks by industry, performance, or market cap.
-
-👉 **Powerful Search**: Quickly find the best stocks with an intelligent search system that helps you navigate through Signalist.
-
-👉 **Watchlist & Alerts**: Create a personalized watchlist, set alert thresholds for price changes or volume spikes, and receive instant email notifications to stay on top of the market.
-
-👉 **Company Insights**: Explore detailed financial data such as PE ratio, EPS, revenue, recent news, filings, analyst ratings, and sentiment scores for informed decision-making.
-
-👉 **Real-Time Workflows**: Powered by **Inngest**, automate event-driven processes like price updates, alert scheduling, automated reporting, and AI-driven insights.
-
-👉 **AI-Powered Alerts & Summaries**: Generate personalized market summaries, daily digests, and earnings report notifications, helping users track performance and make data-driven decisions.
-
-👉 **Customizable Notifications**: Fine-tune alerts and notifications based on user watchlists and preferences for a highly personalized experience.
-
-👉 **Analytics & Insights**: Gain insights into user behavior, stock trends, and engagement metrics, enabling smarter business and trading decisions.
-
-And many more, including code architecture and reusability.
-
-## <a name="quick-start">🤸 Quick Start</a>
-
-Follow these steps to set up the project locally on your machine.
-
-**Prerequisites**
-
-Make sure you have the following installed on your machine:
-
-- [Git](https://git-scm.com/)
-- [Node.js](https://nodejs.org/en)
-- [npm](https://www.npmjs.com/) (Node Package Manager)
-
-
-
-**Installation**
-
-Install the project dependencies using npm:
-
-```bash
+```powershell
 npm install
+Copy-Item .env.example .env
 ```
 
-**Set Up Environment Variables**
+Edit the root `.env` with a local MongoDB URI, a long random `BETTER_AUTH_SECRET`, and `BETTER_AUTH_URL=http://127.0.0.1:4000`. The server loads this root `.env` file. `.env.example` contains placeholders only; do not commit real credentials. The app can start without a configured database, but authentication and portfolio persistence will remain unavailable until MongoDB connects.
 
-Create a new file named `.env` in the root of your project and add the following content:
+`MONGODB_TRANSACTIONS_ENABLED` is `false` in the example and should remain so unless the database topology has been deliberately configured and verified to support transactions. Enabling it does not configure a market-data provider or verify transaction guarantees.
 
-```env
-NODE_ENV='development'
-NEXT_PUBLIC_BASE_URL=http://localhost:3000
+## Development
 
-# FINNHUB
-NEXT_PUBLIC_NEXT_PUBLIC_FINNHUB_API_KEY=
-FINNHUB_BASE_URL=https://finnhub.io/api/v1
+Run both workspaces from the repository root:
 
-# MONGODB
-MONGODB_URI=
-
-# BETTER AUTH
-BETTER_AUTH_SECRET=
-BETTER_AUTH_URL=http://localhost:3000
-
-# GEMINI
-GEMINI_API_KEY=
-
-#NODEMAILER
-NODEMAILER_EMAIL=
-NODEMAILER_PASSWORD=
-```
-
-Replace the placeholder values with your real credentials. You can get these by signing up at: [**MongoDB**](https://www.mongodb.com/products/platform/atlas-database), [**Gemini**](https://aistudio.google.com/prompts/new_chat?utm_source=chatgpt.com), [**Inngest**](https://jsm.dev/stocks-inggest), [**Finnhub**](https://finnhub.io).
-
-**Running the Project**
-
-```bash
+```powershell
 npm run dev
-npx inngest-cli@latest dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) in your browser to view the project.
+This starts the client at [http://127.0.0.1:5173](http://127.0.0.1:5173) and the API at [http://127.0.0.1:4000](http://127.0.0.1:4000). The API health endpoint is `GET /api/health`; `GET /api/ready` reports whether MongoDB is connected.
+
+The workspaces can also be started separately with `npm run dev:client` and `npm run dev:server`.
+
+## Checks
+
+Available root commands include:
+
+```powershell
+npm test
+npm run typecheck
+npm run lint
+npm run build
+npm run test:integration-guard
+```
+
+`npm run test:integration-guard` checks integration-test safety gates; it does not prove MongoDB transaction behavior. `npm run test:integration` is the database-backed integration suite and must only be run with the guarded, isolated local test replica-set setup described in `server/docs/task-11e-mongodb-integration.md`. Optional `test:live`, `test:finnhub`, `test:gemini`, `test:smtp`, and `test:inngest` scripts may contact external services; they are not required for normal local development.
+
+## Legacy files
+
+The root `app/`, `components/`, `hooks/`, `lib/`, `middleware/`, and root Next.js configuration are legacy code, not entry points used by the current root workspace scripts. `stock-app/` is a separate Next.js starter with its own package scripts. Their retention is under review; use `client/` and `server/` for the active application. The legacy Next.js Finnhub actions read `FINNHUB_API_KEY`, but that setting is not used by the active app's default provider and is intentionally absent from `.env.example`.
 
 

@@ -1,7 +1,7 @@
-
+﻿
 
 # dependencies
-/node_modules
+node_modules/
 .next
 /.pnp
 .pnp.*
@@ -41,3 +41,13 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# Vite client output
+/client/dist/
+/client/.vite/
+
+# Express server output
+/server/dist/
+
+# Logs
+*.log

@@ -3,11 +3,21 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "next dev --turbopack",
-    "build": "next build",
-    "start": "next start",
-    "lint": "eslint",
-    "test:db": "node scripts/test-db.mjs",
+    "dev": "npm run dev:both",
+    "dev:client": "npm run dev --workspace @signalist/client",
+    "dev:server": "npm run dev --workspace @signalist/server",
+    "dev:both": "node scripts/dev.mjs",
+    "build": "npm run build --workspaces --if-present",
+    "build:client": "npm run build --workspace @signalist/client",
+    "build:server": "npm run build --workspace @signalist/server",
+    "typecheck": "npm run typecheck:client && npm run typecheck:server",
+    "typecheck:client": "npm run typecheck --workspace @signalist/client",
+    "typecheck:server": "npm run typecheck --workspace @signalist/server",
+    "lint": "eslint client/src client/vite.config.ts server/src",
+    "test:db": "node --import tsx scripts/test-db.mjs",
+    "test:db-config": "node --import tsx --test tests/test-database-config.test.ts",
+    "test:integration": "node --import tsx scripts/run-integration-tests.mjs",
+    "test:integration-guard": "node --import tsx --test tests/integration-runner.test.ts tests/test-database-config.test.ts",
     "test": "node --import tsx --test tests/all.test.ts",
     "test:watch": "node --import tsx --test --watch tests/all.test.ts",
     "test:coverage": "node --import tsx --test --experimental-test-coverage tests/all.test.ts",
@@ -51,7 +61,6 @@
     "tailwind-merge": "^3.3.1"
   },
   "devDependencies": {
-    "@eslint/eslintrc": "^3",
     "@tailwindcss/postcss": "^4",
     "@types/express": "^5.0.6",
     "@types/node": "^20.19.43",
@@ -65,12 +74,17 @@
     "tsx": "^4.23.15",
     "tw-animate-css": "^1.3.7",
     "typescript": "^5.9.3",
-    "vite": "^8.3.8"
+    "vite": "^8.3.8",
+    "typescript-eslint": "^8.57.0"
   },
   "overrides": {
     "inngest": {
       "zod": "^4.6.7"
     },
     "postcss": "^8.5.33"
-  }
+  },
+  "workspaces": [
+    "client",
+    "server"
+  ]
 }
