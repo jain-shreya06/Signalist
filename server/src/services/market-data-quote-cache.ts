@@ -9,13 +9,15 @@ export type QuoteCacheEntry = Readonly<{
   freshUntil: number;
 }>;
 
+export type QuoteCacheResult<T> = T | PromiseLike<T>;
+
 export interface QuoteCache {
   get(
     providerId: string,
     instrument: InstrumentIdentity,
     now: Date,
     maxStalenessMs: number,
-  ): QuoteCacheEntry | undefined;
+  ): QuoteCacheResult<QuoteCacheEntry | undefined>;
   set(
     providerId: string,
     instrument: InstrumentIdentity,
@@ -23,7 +25,7 @@ export interface QuoteCache {
     now: Date,
     ttlMs: number,
     maxStalenessMs: number,
-  ): boolean;
+  ): QuoteCacheResult<boolean>;
 }
 
 type CacheEntry = QuoteCacheEntry;

@@ -261,7 +261,12 @@ export class MarketDataService {
     }
 
     const now = this.readClock();
-    const cachedEntry = this.readCachedQuote(identity.instrument, now);
+    let cachedEntry: QuoteCacheEntry | undefined;
+    try {
+      cachedEntry = await this.readCachedQuote(identity.instrument, now);
+    } catch {
+      cachedEntry = undefined;
+    }
     if (cachedEntry && this.isFresh(cachedEntry, now)) {
       return cloneQuote(cachedEntry.quote);
     }
@@ -323,14 +328,18 @@ export class MarketDataService {
       throw new MarketDataServiceError("QUOTE_UNAVAILABLE");
     }
 
-    this.cache.set(
-      this.cacheProviderId,
-      instrument,
-      quote,
-      now,
-      this.cacheTtlMs,
-      this.maxStalenessMs,
-    );
+    try {
+      await this.cache.set(
+        this.cacheProviderId,
+        instrument,
+        quote,
+        now,
+        this.cacheTtlMs,
+        this.maxStalenessMs,
+      );
+    } catch {
+      // Cache failures must not hide a valid provider response.
+    }
     return {
       ...quote,
       freshness: quote.freshness === "fresh" && providerAge <= this.cacheTtlMs
@@ -442,11 +451,11 @@ export class MarketDataService {
     return validated.quote;
   }
 
-  private readCachedQuote(
+  private async readCachedQuote(
     instrument: InstrumentIdentity,
     now: Date,
-  ): QuoteCacheEntry | undefined {
-    const entry = this.cache.get(
+  ): Promise<QuoteCacheEntry | undefined> {
+    const entry = await this.cache.get(
       this.cacheProviderId,
       instrument,
       now,

@@ -6,7 +6,11 @@ import type {
   FinnhubEntitlement,
   FinnhubQuoteConfiguration,
 } from "../server/src/providers/finnhub/finnhub.types.ts";
-import { InMemoryQuoteCache } from "../server/src/services/market-data-quote-cache.ts";
+import {
+  InMemoryQuoteCache,
+  type QuoteCache,
+  type QuoteCacheEntry,
+} from "../server/src/services/market-data-quote-cache.ts";
 import {
   createMarketDataService,
   MarketDataServiceError,
@@ -212,15 +216,18 @@ test("concurrent requests for the same key share one provider request", async ()
   let calls = 0;
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
+  let markStarted!: () => void;
+  const started = new Promise<void>((resolve) => { markStarted = resolve; });
   const service = createService(provider(async () => {
     calls += 1;
+    markStarted();
     await gate;
     return { success: true, value: quote() };
   }));
 
   const first = service.fetchQuote({ exchange: "NSE", symbol: "RELIANCE" });
   const second = service.fetchQuote({ exchange: "NSE", symbol: "RELIANCE" });
-  await Promise.resolve();
+  await started;
   assert.equal(calls, 1);
   release();
   const [firstResult, secondResult] = await Promise.all([first, second]);
@@ -254,6 +261,64 @@ test("failed in-flight quote requests are removed so a later request can retry",
   await assert.rejects(service.fetchQuote({ exchange: "NSE", symbol: "RELIANCE" }), isServiceError("PROVIDER_UNAVAILABLE"));
   assert.equal((await service.fetchQuote({ exchange: "NSE", symbol: "RELIANCE" })).freshness, "fresh");
   assert.equal(calls, 2);
+});
+
+test("asynchronous quote caches share fresh entries across service instances", async () => {
+  const entries = new Map<string, QuoteCacheEntry>();
+  const cache: QuoteCache = {
+    async get(providerId: string, instrument: InstrumentIdentity) {
+      return entries.get(JSON.stringify([providerId, instrument.exchange, instrument.symbol]));
+    },
+    async set(
+      providerId: string,
+      instrument: InstrumentIdentity,
+      value: unknown,
+      now: Date,
+      ttlMs: number,
+    ) {
+      if (typeof value !== "object" || value === null) return false;
+      entries.set(JSON.stringify([providerId, instrument.exchange, instrument.symbol]), {
+        quote: value as QuoteCacheEntry["quote"],
+        freshUntil: now.getTime() + ttlMs,
+      });
+      return true;
+    },
+  };
+  let providerCalls = 0;
+  const createProvider = () => provider(async () => {
+    providerCalls += 1;
+    return { success: true, value: quote("RELIANCE", "realtime", "shared-provider") };
+  }, "shared-provider");
+
+  const firstService = createService(createProvider(), { cache });
+  const secondService = createService(createProvider(), { cache });
+
+  await firstService.fetchQuote({ exchange: "NSE", symbol: "RELIANCE" });
+  const cached = await secondService.fetchQuote({ exchange: "NSE", symbol: "RELIANCE" });
+
+  assert.equal(cached.freshness, "fresh");
+  assert.equal(providerCalls, 1);
+});
+
+test("quote cache failures do not prevent fetching and returning provider data", async () => {
+  const cache: QuoteCache = {
+    async get() {
+      throw new Error("cache unavailable");
+    },
+    async set() {
+      throw new Error("cache unavailable");
+    },
+  };
+  let providerCalls = 0;
+  const service = createService(provider(async () => {
+    providerCalls += 1;
+    return { success: true, value: quote() };
+  }), { cache });
+
+  const result = await service.fetchQuote({ exchange: "NSE", symbol: "RELIANCE" });
+
+  assert.equal(result.freshness, "fresh");
+  assert.equal(providerCalls, 1);
 });
 
 function modeProvider(
