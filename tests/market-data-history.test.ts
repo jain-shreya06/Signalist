@@ -26,6 +26,7 @@ function candle(timestamp: number, overrides: Partial<HistoricalCandle> = {}): H
     ...INSTRUMENT,
     currency: "INR",
     timestamp: new Date(timestamp * 1_000),
+    fetchedAt: new Date((timestamp + 1) * 1_000),
     interval: "1d",
     openPaise: 249_000,
     highPaise: 251_050,
@@ -33,7 +34,9 @@ function candle(timestamp: number, overrides: Partial<HistoricalCandle> = {}): H
     closePaise: 250_025,
     volume: { value: 123_456, unit: "SHARES" },
     providerId: "mock",
+    providerInstrumentId: "MOCK.RELIANCE",
     dataMode: "end_of_day",
+    freshness: "fresh",
     ...overrides,
   };
 }
@@ -62,7 +65,7 @@ test("historical service delegates validated input and returns inclusive-range c
   const service = createMarketDataService(providerWithCandles(async (instrument, interval, range) => {
     received = { instrument, interval, range };
     return { success: true, value: [candle(3), candle(1)] };
-  }));
+  }), { clock: () => new Date(5_000) });
 
   const result = await service.fetchCandles(
     { exchange: " nse ", symbol: " reliance " },
@@ -76,6 +79,58 @@ test("historical service delegates validated input and returns inclusive-range c
     range: { from: 1, to: 3 },
   });
   assert.deepEqual(result.map((item) => item.timestamp.getTime()), [1_000, 3_000]);
+  assert.deepEqual(result.map((item) => item.fetchedAt.getTime()), [2_000, 4_000]);
+  assert.deepEqual(result.map((item) => item.freshness), ["fresh", "fresh"]);
+  assert.deepEqual(result.map((item) => item.providerInstrumentId), ["MOCK.RELIANCE", "MOCK.RELIANCE"]);
+  assert.notEqual(result[0].timestamp.getTime(), result[0].fetchedAt.getTime());
+});
+
+test("historical service rejects future event and retrieval timestamps independently of requested range", async () => {
+  const futureEventService = createMarketDataService(providerWithCandles(async () => ({
+    success: true,
+    value: [candle(6)],
+  })), { clock: () => new Date(5_000) });
+  await assert.rejects(
+    futureEventService.fetchCandles(INSTRUMENT, "1d", { from: 1, to: 10 }),
+    (error: unknown) => error instanceof MarketDataServiceError && error.code === "MALFORMED_PROVIDER_RESPONSE",
+  );
+
+  const futureRetrievalService = createMarketDataService(providerWithCandles(async () => ({
+    success: true,
+    value: [candle(2, { fetchedAt: new Date(6_000) })],
+  })), { clock: () => new Date(5_000) });
+  await assert.rejects(
+    futureRetrievalService.fetchCandles(INSTRUMENT, "1d", { from: 1, to: 10 }),
+    (error: unknown) => error instanceof MarketDataServiceError && error.code === "MALFORMED_PROVIDER_RESPONSE",
+  );
+
+  const futureRangeService = createMarketDataService(providerWithCandles(async () => ({
+    success: true,
+    value: [candle(100, { fetchedAt: new Date(101_000) })],
+  })), { clock: () => new Date(5_000) });
+  await assert.rejects(
+    futureRangeService.fetchCandles(INSTRUMENT, "1d", { from: 99, to: 102 }),
+    (error: unknown) => error instanceof MarketDataServiceError && error.code === "MALFORMED_PROVIDER_RESPONSE",
+  );
+});
+
+test("historical service rejects candles without required provenance", async (context) => {
+  for (const [description, overrides] of [
+    ["missing retrieval time", { fetchedAt: undefined }],
+    ["missing provider identity", { providerId: "" }],
+    ["invalid freshness", { freshness: "unverified" }],
+  ] as const) {
+    await context.test(description, async () => {
+      const service = createMarketDataService(providerWithCandles(async () => ({
+        success: true,
+        value: [candle(2, overrides as Partial<HistoricalCandle>)],
+      })), { clock: () => new Date(5_000) });
+      await assert.rejects(
+        service.fetchCandles(INSTRUMENT, "1d", { from: 1, to: 3 }),
+        (error: unknown) => error instanceof MarketDataServiceError && error.code === "MALFORMED_PROVIDER_RESPONSE",
+      );
+    });
+  }
 });
 
 test("historical service rejects malformed and non-increasing ranges before provider invocation", async () => {
@@ -130,6 +185,7 @@ test("historical service rejects empty, duplicate, out-of-range, mixed, and malf
     ["wrong exchange", [candle(2, { exchange: "BSE" })], "MALFORMED_PROVIDER_RESPONSE"],
     ["wrong interval", [candle(2, { interval: "5m" })], "MALFORMED_PROVIDER_RESPONSE"],
     ["mixed providers", [candle(1), candle(2, { providerId: "another-provider" })], "MALFORMED_PROVIDER_RESPONSE", null],
+    ["mixed provider instruments", [candle(1), candle(2, { providerInstrumentId: "OTHER.RELIANCE" })], "MALFORMED_PROVIDER_RESPONSE"],
     ["unconfigured provider", [candle(2, { providerId: "another-provider" })], "MALFORMED_PROVIDER_RESPONSE"],
     ["invalid price", [candle(2, { openPaise: 0 })], "MALFORMED_PROVIDER_RESPONSE"],
     ["invalid timestamp", [candle(2, { timestamp: new Date(Number.NaN) })], "MALFORMED_PROVIDER_RESPONSE"],

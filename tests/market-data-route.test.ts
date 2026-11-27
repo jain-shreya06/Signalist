@@ -62,7 +62,8 @@ const CANDLE: HistoricalCandle = {
   exchange: "NSE",
   symbol: "RELIANCE",
   currency: "INR",
-  timestamp: new Date("2026-01-02T03:45:00Z"),
+  timestamp: new Date("2026-01-02T03:04:05Z"),
+  fetchedAt: new Date("2026-01-02T03:04:06Z"),
   interval: "1d",
   openPaise: 249_000,
   highPaise: 251_050,
@@ -70,7 +71,9 @@ const CANDLE: HistoricalCandle = {
   closePaise: 250_025,
   volume: { value: 123456, unit: "SHARES" },
   providerId: "mock",
+  providerInstrumentId: "MOCK.RELIANCE",
   dataMode: "end_of_day",
+  freshness: "fresh",
 };
 
 function createService(provider: MarketDataProvider): MarketDataService {
@@ -153,11 +156,11 @@ test("candles route validates interval and range and returns canonical candles",
     exchange: "BSE",
     symbol: "500325",
     interval: "1d",
-    from: "1767325499",
-    to: "1767325501",
+    from: "1767323044",
+    to: "1767323046",
   });
   assert.equal(response.statusCode, 200);
-  assert.deepEqual(receivedRange, { from: 1767325499, to: 1767325501 });
+  assert.deepEqual(receivedRange, { from: 1767323044, to: 1767323046 });
   assert.equal(Array.isArray(response.body), true);
   assert.equal((response.body as Array<Record<string, unknown>>)[0].interval, "1d");
 });

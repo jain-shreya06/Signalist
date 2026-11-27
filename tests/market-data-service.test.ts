@@ -34,6 +34,7 @@ const CANDLE: HistoricalCandle = {
   symbol: "RELIANCE",
   currency: "INR",
   timestamp: new Date("2026-01-02T03:45:00Z"),
+  fetchedAt: new Date("2026-01-02T03:45:01Z"),
   interval: "1d",
   openPaise: 249_000,
   highPaise: 251_050,
@@ -41,7 +42,9 @@ const CANDLE: HistoricalCandle = {
   closePaise: 250_025,
   volume: { value: 123456, unit: "SHARES" },
   providerId: "mock",
+  providerInstrumentId: "MOCK.RELIANCE",
   dataMode: "end_of_day",
+  freshness: "fresh",
 };
 
 function quoteProvider(
@@ -84,6 +87,31 @@ test("service delegates valid quote requests and passes canonical data through",
   assert.deepEqual(result, AVAILABLE_QUOTE);
 });
 
+test("service rejects quote event and retrieval timestamps later than its clock", async () => {
+  const now = new Date("2026-01-02T03:04:06Z");
+  const futureQuotes: NormalizedQuote[] = [
+    {
+      ...AVAILABLE_QUOTE,
+      providerAt: new Date(now.getTime() + 1),
+      fetchedAt: new Date(now.getTime() + 2),
+    },
+    {
+      ...AVAILABLE_QUOTE,
+      fetchedAt: new Date(now.getTime() + 1),
+    },
+  ];
+
+  for (const quote of futureQuotes) {
+    const service = createMarketDataService(quoteProvider({ success: true, value: quote }), {
+      clock: () => new Date(now),
+    });
+    await assert.rejects(
+      service.fetchQuote({ exchange: "NSE", symbol: "RELIANCE" }),
+      (error: unknown) => error instanceof MarketDataServiceError && error.code === "MALFORMED_PROVIDER_RESPONSE",
+    );
+  }
+});
+
 test("service delegates valid candle requests and passes canonical candles through", async () => {
   let received: {
     instrument: InstrumentIdentity;
@@ -100,7 +128,7 @@ test("service delegates valid candle requests and passes canonical candles throu
     },
   };
   const service = createMarketDataService(provider, {
-    clock: () => new Date(AVAILABLE_QUOTE.fetchedAt),
+    clock: () => new Date(CANDLE.fetchedAt),
   });
   const range = Object.freeze({ from: 1767325499, to: 1767325501 });
   const result = await service.fetchCandles(

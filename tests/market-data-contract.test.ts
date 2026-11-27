@@ -90,7 +90,7 @@ test("decimal conversion handles safe-integer boundaries", () => {
   }
 });
 
-test("timestamps accept valid dates and reject malformed or future provider quotes", () => {
+test("timestamps accept valid dates and reject malformed values", () => {
   assert.equal(validateTimestamp("2026-01-02T03:04:05Z").success, true);
   assert.equal(validateTimestamp(new Date("2026-01-02T03:04:05.000Z")).success, true);
   for (const value of ["", "not-a-date", "2026-02-30T00:00:00Z", null, undefined, Number.NaN, new Date(Number.NaN)]) {
@@ -369,6 +369,7 @@ const VALID_CANDLE = {
   symbol: "500325",
   currency: "INR",
   timestamp: "2026-01-02T03:45:00Z",
+  fetchedAt: "2026-01-02T03:45:01Z",
   interval: "5m",
   open: "2490.00",
   high: "2510.50",
@@ -377,7 +378,9 @@ const VALID_CANDLE = {
   volume: 123456,
   volumeUnit: "SHARES",
   providerId: "provider-a",
+  providerInstrumentId: "500325.BO",
   dataMode: "end_of_day",
+  freshness: "fresh",
 };
 
 test("historical candles validate and normalize OHLCV data", () => {
@@ -389,6 +392,7 @@ test("historical candles validate and normalize OHLCV data", () => {
     symbol: "500325",
     currency: "INR",
     timestamp: new Date("2026-01-02T03:45:00Z"),
+    fetchedAt: new Date("2026-01-02T03:45:01Z"),
     interval: "5m",
     openPaise: 249_000,
     highPaise: 251_050,
@@ -396,7 +400,9 @@ test("historical candles validate and normalize OHLCV data", () => {
     closePaise: 250_025,
     volume: { value: 123456, unit: "SHARES" },
     providerId: "provider-a",
+    providerInstrumentId: "500325.BO",
     dataMode: "end_of_day",
+    freshness: "fresh",
   };
   assert.deepEqual(result.candle, expected);
   assert.equal(validateHistoricalCandle(result.candle).success, true);
@@ -405,6 +411,7 @@ test("historical candles validate and normalize OHLCV data", () => {
     symbol: "500325",
     currency: "INR",
     timestamp: new Date("2026-01-02T03:45:00Z"),
+    fetchedAt: new Date("2026-01-02T03:45:01Z"),
     interval: "5m",
     open: "2490.00",
     high: "2510.50",
@@ -412,7 +419,9 @@ test("historical candles validate and normalize OHLCV data", () => {
     close: "2500.25",
     volume: { value: 123456, unit: "SHARES" },
     providerId: "provider-a",
+    providerInstrumentId: "500325.BO",
     dataMode: "end_of_day",
+    freshness: "fresh",
   }).success, false);
 });
 
@@ -420,6 +429,11 @@ test("historical candles reject invalid intervals, timestamps, volume and OHLC r
   for (const overrides of [
     { interval: "ticks" },
     { timestamp: "invalid" },
+    { fetchedAt: "invalid" },
+    { fetchedAt: "2026-01-02T03:44:59Z" },
+    { providerId: "" },
+    { providerInstrumentId: " " },
+    { freshness: "unknown" },
     { volume: -1 },
     { volumeUnit: "LOT" },
     { dataMode: "live" },
@@ -428,6 +442,30 @@ test("historical candles reject invalid intervals, timestamps, volume and OHLC r
     { close: "12.341" },
   ]) {
     assert.equal(validateRawHistoricalCandle({ ...VALID_CANDLE, ...overrides }).success, false);
+  }
+});
+
+test("historical candles require valid retrieval and provider provenance", () => {
+  for (const overrides of [
+    { fetchedAt: undefined },
+    { fetchedAt: "not-a-date" },
+    { fetchedAt: "2026-01-02T03:44:59Z" },
+    { providerId: undefined },
+    { providerId: " " },
+    { providerInstrumentId: " " },
+    { freshness: undefined },
+    { freshness: "unavailable" },
+  ]) {
+    assert.equal(validateRawHistoricalCandle({ ...VALID_CANDLE, ...overrides }).success, false);
+  }
+});
+
+test("historical candle normalization does not invent an unavailable provider instrument identity", () => {
+  const { providerInstrumentId: _providerInstrumentId, ...withoutProviderInstrumentId } = VALID_CANDLE;
+  const result = validateRawHistoricalCandle(withoutProviderInstrumentId);
+  assert.equal(result.success, true);
+  if (result.success) {
+    assert.equal(Object.hasOwn(result.candle, "providerInstrumentId"), false);
   }
 });
 

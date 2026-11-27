@@ -1,6 +1,7 @@
 import {
   isHistoricalInterval,
   isValidHistoricalRange,
+  classifyHistoricalFreshness,
   validateHistoricalCandle,
   validateInstrumentIdentity,
   validateQuote,
@@ -438,10 +439,13 @@ export class MarketDataService {
     expectedMode?: DataMode,
   ): NormalizedQuote {
     const validated = validateQuote(value);
+    const now = this.readClock();
     if (
       !validated.success ||
       validated.quote.exchange !== instrument.exchange ||
       validated.quote.symbol !== instrument.symbol ||
+      validated.quote.fetchedAt.getTime() > now.getTime() ||
+      (validated.quote.providerAt !== null && validated.quote.providerAt.getTime() > now.getTime()) ||
       (expectedMode !== undefined && validated.quote.dataMode !== expectedMode) ||
       (this.provider.providerId !== undefined &&
         validated.quote.providerId !== this.provider.providerId.trim())
@@ -468,6 +472,8 @@ export class MarketDataService {
       validated.quote.freshness === "unavailable" ||
       validated.quote.exchange !== instrument.exchange ||
       validated.quote.symbol !== instrument.symbol ||
+      validated.quote.fetchedAt.getTime() > now.getTime() ||
+      validated.quote.providerAt.getTime() > now.getTime() ||
       (this.provider.providerId !== undefined &&
         validated.quote.providerId !== this.provider.providerId.trim())
     ) return undefined;
@@ -559,6 +565,8 @@ export class MarketDataService {
       : "";
     const fromMilliseconds = range.from * 1_000;
     const toMilliseconds = range.to * 1_000;
+    const now = this.readClock();
+    let seriesProviderInstrumentId: string | undefined;
     for (const providerCandle of result.value) {
       const validated = validateHistoricalCandle(providerCandle);
       if (!validated.success) {
@@ -572,18 +580,25 @@ export class MarketDataService {
         candle.interval !== interval ||
         timestamp < fromMilliseconds ||
         timestamp > toMilliseconds ||
+        timestamp > now.getTime() ||
+        candle.fetchedAt.getTime() > now.getTime() ||
         seenTimestamps.has(timestamp) ||
         (configuredProviderId.length > 0 && candle.providerId !== configuredProviderId) ||
         (seriesProviderId !== undefined && candle.providerId !== seriesProviderId) ||
+        (seriesProviderInstrumentId !== undefined && candle.providerInstrumentId !== undefined &&
+          candle.providerInstrumentId !== seriesProviderInstrumentId) ||
         (seriesDataMode !== undefined && candle.dataMode !== seriesDataMode)
       ) throw new MarketDataServiceError("MALFORMED_PROVIDER_RESPONSE");
       seriesProviderId ??= candle.providerId;
+      seriesProviderInstrumentId ??= candle.providerInstrumentId;
       seriesDataMode ??= candle.dataMode;
       seenTimestamps.add(timestamp);
       candles.push({
         ...candle,
         timestamp: new Date(timestamp),
+        fetchedAt: new Date(candle.fetchedAt.getTime()),
         volume: { ...candle.volume },
+        freshness: classifyHistoricalFreshness(candle.timestamp, now, this.maxStalenessMs),
       });
     }
     candles.sort((left, right) => left.timestamp.getTime() - right.timestamp.getTime());

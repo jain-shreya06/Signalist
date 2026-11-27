@@ -1,5 +1,6 @@
 import {
   resolveProviderInstrument,
+  classifyHistoricalFreshness,
   isHistoricalInterval,
   isValidHistoricalRange,
   validateRawHistoricalCandle,
@@ -461,6 +462,7 @@ export function normalizeFinnhubCandles(
   interval: HistoricalInterval,
   response: unknown,
   configuration: FinnhubAdapterConfiguration,
+  fetchedAt = new Date(),
 ): FinnhubAdapterResult<readonly HistoricalCandle[]> {
   if (!configuration.candle) {
     return { success: false, error: "missing_candle_configuration" };
@@ -582,6 +584,7 @@ export function normalizeFinnhubCandles(
       symbol: instrument.symbol,
       currency: "INR",
       timestamp: timestamp.toISOString(),
+      fetchedAt: fetchedAt.toISOString(),
       interval,
       open,
       high,
@@ -590,7 +593,9 @@ export function normalizeFinnhubCandles(
       volume: volumeNumber,
       volumeUnit: configuration.candle.volumeUnit,
       providerId: FINNHUB_PROVIDER_ID,
+      providerInstrumentId: mapping.providerInstrumentId,
       dataMode: configuration.candle.dataMode,
+      freshness: classifyHistoricalFreshness(timestamp, fetchedAt),
     };
     const normalizedCandle = validateRawHistoricalCandle(rawCandle);
     if (!normalizedCandle.success) return { success: false, error: "malformed_provider_response" };
@@ -611,6 +616,7 @@ export type FinnhubAdapter = Readonly<{
     instrument: FinnhubInstrument,
     interval: HistoricalInterval,
     response: unknown,
+    fetchedAt?: Date,
   ): FinnhubAdapterResult<readonly HistoricalCandle[]>;
   fetchQuote(
     instrument: FinnhubInstrument,
@@ -801,8 +807,8 @@ export function createFinnhubAdapter(
     normalizeQuote(instrument, response, fetchedAt) {
       return normalizeFinnhubQuote(instrument, response, fetchedAt, configuration);
     },
-    normalizeCandles(instrument, interval, response) {
-      return normalizeFinnhubCandles(instrument, interval, response, configuration);
+    normalizeCandles(instrument, interval, response, fetchedAt) {
+      return normalizeFinnhubCandles(instrument, interval, response, configuration, fetchedAt);
     },
     async fetchQuote(instrument) {
       return fetchQuoteWithConfiguration(instrument, configuration.quote);
@@ -885,6 +891,7 @@ export function createFinnhubAdapter(
         interval,
         requestResult.payload,
         configuration,
+        new Date(),
       );
     },
   };

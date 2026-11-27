@@ -79,6 +79,7 @@ const CANDLE: HistoricalCandle = {
   symbol: "RELIANCE",
   currency: "INR",
   timestamp: new Date("2026-01-02T03:00:00Z"),
+  fetchedAt: new Date("2026-01-02T03:00:01Z"),
   interval: "1d",
   openPaise: 249_000,
   highPaise: 251_050,
@@ -86,7 +87,9 @@ const CANDLE: HistoricalCandle = {
   closePaise: 250_025,
   volume: { value: 123_456, unit: "SHARES" },
   providerId: "mock",
+  providerInstrumentId: "MOCK.RELIANCE",
   dataMode: "end_of_day",
+  freshness: "fresh",
 };
 
 function provider(

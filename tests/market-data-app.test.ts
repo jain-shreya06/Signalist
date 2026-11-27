@@ -15,8 +15,10 @@ const quote: NormalizedQuote = {
 };
 const candle: HistoricalCandle = {
   exchange: "NSE", symbol: "RELIANCE", currency: "INR", timestamp: new Date("2026-01-02T03:45:00Z"),
+  fetchedAt: new Date("2026-01-02T03:45:01Z"),
   interval: "1d", openPaise: 249000, highPaise: 251050, lowPaise: 248510, closePaise: 250025,
-  volume: { value: 123456, unit: "SHARES" }, providerId: "mock", dataMode: "end_of_day",
+  volume: { value: 123456, unit: "SHARES" }, providerId: "mock", providerInstrumentId: "MOCK.RELIANCE",
+  dataMode: "end_of_day", freshness: "stale",
 };
 
 async function withServer(app: ReturnType<typeof createApp>, run: (base: string) => Promise<void>) {

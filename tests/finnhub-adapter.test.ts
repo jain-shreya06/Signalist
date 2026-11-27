@@ -203,6 +203,7 @@ test("Finnhub candle response normalizes with explicit configuration", () => {
       v: ["123456"],
     },
     createConfiguration(),
+    new Date(1_760_000_001_000),
   );
   assert.equal(result.success, true);
   if (!result.success) return;
@@ -217,6 +218,11 @@ test("Finnhub candle response normalizes with explicit configuration", () => {
   assert.equal(result.value[0].volume.unit, "SHARES");
   assert.equal(result.value[0].volume.value, 123456);
   assert.equal(result.value[0].dataMode, "end_of_day");
+  assert.equal(result.value[0].providerId, "finnhub");
+  assert.equal(result.value[0].providerInstrumentId, "RELIANCE.NS");
+  assert.equal(result.value[0].timestamp.toISOString(), "2025-10-09T08:53:20.000Z");
+  assert.equal(result.value[0].fetchedAt.toISOString(), "2025-10-09T08:53:21.000Z");
+  assert.equal(result.value[0].freshness, "fresh");
 });
 
 test("Finnhub candle rejects missing data, malformed arrays, timestamps and resolutions", () => {

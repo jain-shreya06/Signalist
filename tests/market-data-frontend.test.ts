@@ -43,6 +43,7 @@ const candle: HistoricalCandle = {
   symbol: "RELIANCE",
   currency: "INR",
   timestamp: providerAt,
+  fetchedAt: "2026-01-02T03:45:01.000Z",
   interval: "1d",
   openPaise: 249_000,
   highPaise: 251_050,
@@ -50,7 +51,9 @@ const candle: HistoricalCandle = {
   closePaise: 250_025,
   volume: { value: 123_456, unit: "SHARES" },
   providerId: "finnhub",
+  providerInstrumentId: "RELIANCE.NS",
   dataMode: "end_of_day",
+  freshness: "fresh",
 };
 const candleRequest: HistoricalCandleRequest = {
   ...instrument,
@@ -174,7 +177,11 @@ test("unavailable quote is a valid explicit state and cannot contain placeholder
 });
 
 test("historical parser rejects unsorted, duplicate, out-of-range, or cross-instrument candles", () => {
-  const later = { ...candle, timestamp: "2026-01-02T04:45:00.000Z" };
+  const later = {
+    ...candle,
+    timestamp: "2026-01-02T04:45:00.000Z",
+    fetchedAt: "2026-01-02T04:45:01.000Z",
+  };
   assert.deepEqual(parseHistoricalCandles([candle, later], candleRequest), [candle, later]);
   assert.equal(parseHistoricalCandles([later, candle], candleRequest), null);
   assert.equal(parseHistoricalCandles([candle, candle], candleRequest), null);
@@ -184,6 +191,11 @@ test("historical parser rejects unsorted, duplicate, out-of-range, or cross-inst
   assert.equal(parseHistoricalCandles([{ ...candle, timestamp: "2026-01-03T00:00:00.000Z" }], candleRequest), null);
   assert.equal(parseHistoricalCandles([{ ...candle, closePaise: 300_000 }], candleRequest), null);
   assert.equal(parseHistoricalCandles([{ ...candle, closePaise: 0 }], candleRequest), null);
+  assert.equal(parseHistoricalCandles([{ ...candle, fetchedAt: "invalid" }], candleRequest), null);
+  assert.equal(parseHistoricalCandles([{ ...candle, timestamp: "2026-01-02T04:45:00.000Z" }], candleRequest), null);
+  assert.equal(parseHistoricalCandles([{ ...candle, providerId: "" }], candleRequest), null);
+  assert.equal(parseHistoricalCandles([{ ...candle, providerInstrumentId: " " }], candleRequest), null);
+  assert.equal(parseHistoricalCandles([{ ...candle, freshness: "unavailable" as never }], candleRequest), null);
   assert.deepEqual(parseHistoricalCandles([], candleRequest), []);
 });
 

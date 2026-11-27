@@ -5,6 +5,7 @@ export type MarketDataCurrency = "INR";
 export type DataMode = "realtime" | "delayed";
 export type HistoricalDataMode = "realtime" | "delayed" | "end_of_day";
 export type FreshnessState = "fresh" | "stale" | "unavailable";
+export type HistoricalFreshness = Exclude<FreshnessState, "unavailable">;
 export type QuoteStaleReason =
   | "provider_timeout"
   | "provider_unavailable"
@@ -74,6 +75,7 @@ export type HistoricalCandle = Readonly<{
   symbol: string;
   currency: MarketDataCurrency;
   timestamp: Date;
+  fetchedAt: Date;
   interval: HistoricalInterval;
   openPaise: number;
   highPaise: number;
@@ -81,7 +83,9 @@ export type HistoricalCandle = Readonly<{
   closePaise: number;
   volume: MarketVolume;
   providerId: string;
+  providerInstrumentId?: string;
   dataMode: HistoricalDataMode;
+  freshness: HistoricalFreshness;
 }>;
 
 export type ProviderInstrumentMapping = Readonly<{

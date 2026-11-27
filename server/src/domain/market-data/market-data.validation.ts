@@ -3,6 +3,7 @@ import {
   type AvailableQuote,
   type DataMode,
   type HistoricalCandle,
+  type HistoricalFreshness,
   type HistoricalDataMode,
   type HistoricalInterval,
   type InstrumentIdentity,
@@ -24,6 +25,16 @@ const HISTORICAL_INTERVALS = new Set<HistoricalInterval>([
   "1w",
   "1mo",
 ]);
+export const DEFAULT_MARKET_DATA_FRESHNESS_WINDOW_MS = 300_000;
+
+export function classifyHistoricalFreshness(
+  eventAt: Date,
+  referenceAt: Date,
+  maxAgeMs = DEFAULT_MARKET_DATA_FRESHNESS_WINDOW_MS,
+): HistoricalFreshness {
+  const ageMs = referenceAt.getTime() - eventAt.getTime();
+  return ageMs >= 0 && ageMs <= maxAgeMs ? "fresh" : "stale";
+}
 
 export function isHistoricalInterval(value: unknown): value is HistoricalInterval {
   return typeof value === "string" && HISTORICAL_INTERVALS.has(value as HistoricalInterval);
@@ -491,6 +502,7 @@ export type RawHistoricalCandleInput = Readonly<{
   symbol: unknown;
   currency: unknown;
   timestamp: unknown;
+  fetchedAt: unknown;
   interval: unknown;
   open: unknown;
   high: unknown;
@@ -499,7 +511,9 @@ export type RawHistoricalCandleInput = Readonly<{
   volume: unknown;
   volumeUnit: unknown;
   providerId: unknown;
+  providerInstrumentId?: unknown;
   dataMode: unknown;
+  freshness: unknown;
 }>;
 
 export type RawHistoricalCandleResult =
@@ -517,12 +531,25 @@ export function validateRawHistoricalCandle(value: unknown): RawHistoricalCandle
   if (value.currency !== "INR") return { success: false, error: "invalid_currency" };
   const timestamp = validateTimestamp(value.timestamp);
   if (!timestamp.success) return { success: false, error: "invalid_timestamp" };
+  const fetchedAt = validateTimestamp(value.fetchedAt);
+  if (!fetchedAt.success || timestamp.timestamp.getTime() > fetchedAt.timestamp.getTime()) {
+    return { success: false, error: "invalid_timestamp" };
+  }
   if (typeof value.interval !== "string" || !HISTORICAL_INTERVALS.has(value.interval as HistoricalInterval)) {
     return { success: false, error: "invalid_interval" };
   }
   if (!validateHistoricalDataMode(value.dataMode)) return { success: false, error: "invalid_data_mode" };
   const providerId = validateProviderId(value.providerId);
   if (!providerId) return { success: false, error: "invalid_provider" };
+  const providerInstrumentId = value.providerInstrumentId === undefined
+    ? undefined
+    : validateProviderId(value.providerInstrumentId);
+  if (value.providerInstrumentId !== undefined && !providerInstrumentId) {
+    return { success: false, error: "invalid_provider_instrument" };
+  }
+  if (value.freshness !== "fresh" && value.freshness !== "stale") {
+    return { success: false, error: "invalid_freshness" };
+  }
 
   const prices = validateAvailablePrices([
     value.open,
@@ -551,6 +578,7 @@ export function validateRawHistoricalCandle(value: unknown): RawHistoricalCandle
       ...instrument.instrument,
       currency: "INR",
       timestamp: timestamp.timestamp,
+      fetchedAt: fetchedAt.timestamp,
       interval: value.interval as HistoricalInterval,
       openPaise,
       highPaise,
@@ -558,7 +586,9 @@ export function validateRawHistoricalCandle(value: unknown): RawHistoricalCandle
       closePaise,
       volume: volume.volume,
       providerId,
+      ...(providerInstrumentId === undefined ? {} : { providerInstrumentId }),
       dataMode: value.dataMode,
+      freshness: value.freshness,
     },
   };
 }
@@ -576,12 +606,25 @@ export function validateHistoricalCandle(value: unknown):
   if (value.currency !== "INR") return { success: false, error: "invalid_currency" };
   const timestamp = validateCanonicalTimestamp(value.timestamp);
   if (!timestamp.success) return { success: false, error: "invalid_timestamp" };
+  const fetchedAt = validateCanonicalTimestamp(value.fetchedAt);
+  if (!fetchedAt.success || timestamp.timestamp.getTime() > fetchedAt.timestamp.getTime()) {
+    return { success: false, error: "invalid_timestamp" };
+  }
   if (typeof value.interval !== "string" || !HISTORICAL_INTERVALS.has(value.interval as HistoricalInterval)) {
     return { success: false, error: "invalid_interval" };
   }
   if (!validateHistoricalDataMode(value.dataMode)) return { success: false, error: "invalid_data_mode" };
   const providerId = validateProviderId(value.providerId);
   if (!providerId) return { success: false, error: "invalid_provider" };
+  const providerInstrumentId = value.providerInstrumentId === undefined
+    ? undefined
+    : validateProviderId(value.providerInstrumentId);
+  if (value.providerInstrumentId !== undefined && !providerInstrumentId) {
+    return { success: false, error: "invalid_provider_instrument" };
+  }
+  if (value.freshness !== "fresh" && value.freshness !== "stale") {
+    return { success: false, error: "invalid_freshness" };
+  }
 
   const paiseFields = [
     value.openPaise,
@@ -614,6 +657,7 @@ export function validateHistoricalCandle(value: unknown):
       ...instrument.instrument,
       currency: "INR",
       timestamp: timestamp.timestamp,
+      fetchedAt: fetchedAt.timestamp,
       interval: value.interval as HistoricalInterval,
       openPaise,
       highPaise,
@@ -621,7 +665,9 @@ export function validateHistoricalCandle(value: unknown):
       closePaise,
       volume: volume.volume,
       providerId,
+      ...(providerInstrumentId === undefined ? {} : { providerInstrumentId }),
       dataMode: value.dataMode,
+      freshness: value.freshness as HistoricalFreshness,
     },
   };
 }

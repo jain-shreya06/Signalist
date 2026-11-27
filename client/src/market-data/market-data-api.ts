@@ -49,6 +49,7 @@ export type HistoricalCandle = Readonly<{
   symbol: string;
   currency: "INR";
   timestamp: string;
+  fetchedAt: string;
   interval: HistoricalInterval;
   openPaise: number;
   highPaise: number;
@@ -56,7 +57,9 @@ export type HistoricalCandle = Readonly<{
   closePaise: number;
   volume: Readonly<{ value: number; unit: "SHARES" }>;
   providerId: string;
+  providerInstrumentId?: string;
   dataMode: "realtime" | "delayed" | "end_of_day";
+  freshness: "fresh" | "stale";
 }>;
 
 export type HistoricalCandleRequest = InstrumentIdentity & Readonly<{
@@ -152,7 +155,7 @@ function isTimestamp(value: unknown): value is string {
 }
 
 function isProviderId(value: unknown): value is string {
-  return typeof value === "string" && value.length > 0 && value.length <= 100;
+  return typeof value === "string" && value.trim().length > 0 && value.length <= 100;
 }
 
 function parseVolume(value: unknown): HistoricalCandle["volume"] | null {
@@ -247,17 +250,21 @@ export function parseMarketDataQuote(value: unknown, expected: InstrumentIdentit
 }
 
 const CANDLE_KEYS = [
-  "exchange", "symbol", "currency", "timestamp", "interval", "openPaise", "highPaise", "lowPaise", "closePaise",
-  "volume", "providerId", "dataMode",
+  "exchange", "symbol", "currency", "timestamp", "fetchedAt", "interval", "openPaise", "highPaise", "lowPaise", "closePaise",
+  "volume", "providerId", "providerInstrumentId", "dataMode", "freshness",
 ] as const;
 
 function parseCandle(value: unknown, expected: HistoricalCandleRequest): HistoricalCandle | null {
   if (!isRecord(value) || !hasOnlyKeys(value, CANDLE_KEYS) || !isExpectedInstrument(value, expected)) return null;
   if (
-    value.currency !== "INR" || !isTimestamp(value.timestamp) || value.interval !== expected.interval ||
+    value.currency !== "INR" || !isTimestamp(value.timestamp) || !isTimestamp(value.fetchedAt) ||
+    new Date(value.timestamp).getTime() > new Date(value.fetchedAt).getTime() ||
+    value.interval !== expected.interval ||
     !isPositivePaise(value.openPaise) || !isPositivePaise(value.highPaise) ||
     !isPositivePaise(value.lowPaise) || !isPositivePaise(value.closePaise) ||
     !isProviderId(value.providerId) ||
+    (value.providerInstrumentId !== undefined && !isProviderId(value.providerInstrumentId)) ||
+    (value.freshness !== "fresh" && value.freshness !== "stale") ||
     (value.dataMode !== "realtime" && value.dataMode !== "delayed" && value.dataMode !== "end_of_day")
   ) return null;
   const volume = parseVolume(value.volume);
@@ -274,6 +281,7 @@ function parseCandle(value: unknown, expected: HistoricalCandleRequest): Histori
     symbol: expected.symbol,
     currency: "INR",
     timestamp: value.timestamp,
+    fetchedAt: value.fetchedAt,
     interval: expected.interval,
     openPaise: value.openPaise,
     highPaise: value.highPaise,
@@ -281,7 +289,9 @@ function parseCandle(value: unknown, expected: HistoricalCandleRequest): Histori
     closePaise: value.closePaise,
     volume,
     providerId: value.providerId,
+    ...(value.providerInstrumentId === undefined ? {} : { providerInstrumentId: value.providerInstrumentId }),
     dataMode: value.dataMode,
+    freshness: value.freshness,
   };
 }
 
@@ -290,6 +300,7 @@ export function parseHistoricalCandles(value: unknown, expected: HistoricalCandl
   const candles: HistoricalCandle[] = [];
   let previousTimestamp = -1;
   let seriesProviderId: string | undefined;
+  let seriesProviderInstrumentId: string | undefined;
   let seriesDataMode: HistoricalCandle["dataMode"] | undefined;
   for (const item of value) {
     const candle = parseCandle(item, expected);
@@ -298,10 +309,13 @@ export function parseHistoricalCandles(value: unknown, expected: HistoricalCandl
     if (
       timestamp <= previousTimestamp ||
       (seriesProviderId !== undefined && candle.providerId !== seriesProviderId) ||
+      (seriesProviderInstrumentId !== undefined && candle.providerInstrumentId !== undefined &&
+        candle.providerInstrumentId !== seriesProviderInstrumentId) ||
       (seriesDataMode !== undefined && candle.dataMode !== seriesDataMode)
     ) return null;
     previousTimestamp = timestamp;
     seriesProviderId ??= candle.providerId;
+    seriesProviderInstrumentId ??= candle.providerInstrumentId;
     seriesDataMode ??= candle.dataMode;
     candles.push(candle);
   }
