@@ -90,6 +90,15 @@ export const PositionSchema = new Schema<PositionDocument>(
         message: "quantity must be a positive safe integer number of shares.",
       },
     },
+    reservedQuantity: {
+      type: Number,
+      required: true,
+      default: 0,
+      validate: {
+        validator: isNonNegativeSafeInteger,
+        message: "reservedQuantity must be a non-negative safe integer.",
+      },
+    },
     costBasisPaise: {
       type: Number,
       required: true,

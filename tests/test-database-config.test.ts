@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import mongoose from "mongoose";
 import {
+  ATLAS_TEST_OPT_IN,
   classifyTestDatabaseTopology,
   connectToTestDatabase,
   resetTestDatabase,
@@ -10,23 +11,30 @@ import {
 } from "../server/src/test-database.ts";
 
 const VALID_TEST_URI = "mongodb://test-user:test-password@127.0.0.1:27017/signalist_test?replicaSet=rs0&retryWrites=true&w=majority&appName=signalist-test";
+const VALID_ATLAS_URI = "mongodb+srv://atlas-user:atlas%40password@cluster0.example.mongodb.net/signalist_test?retryWrites=true&w=majority&appName=signalist-test";
 
 async function withDatabaseEnvironment<T>(
   testUri: string | undefined,
   run: () => Promise<T>,
+  atlasOptIn = false,
 ): Promise<T> {
   const previousTestUri = process.env.MONGODB_TEST_URI;
   const previousIntegrationMode = process.env.SIGNALIST_INTEGRATION_TESTS;
+  const previousAtlasOptIn = process.env[ATLAS_TEST_OPT_IN];
   try {
     if (testUri === undefined) delete process.env.MONGODB_TEST_URI;
     else process.env.MONGODB_TEST_URI = testUri;
     process.env.SIGNALIST_INTEGRATION_TESTS = "true";
+    if (atlasOptIn) process.env[ATLAS_TEST_OPT_IN] = "true";
+    else delete process.env[ATLAS_TEST_OPT_IN];
     return await run();
   } finally {
     if (previousTestUri === undefined) delete process.env.MONGODB_TEST_URI;
     else process.env.MONGODB_TEST_URI = previousTestUri;
     if (previousIntegrationMode === undefined) delete process.env.SIGNALIST_INTEGRATION_TESTS;
     else process.env.SIGNALIST_INTEGRATION_TESTS = previousIntegrationMode;
+    if (previousAtlasOptIn === undefined) delete process.env[ATLAS_TEST_OPT_IN];
+    else process.env[ATLAS_TEST_OPT_IN] = previousAtlasOptIn;
   }
 }
 
@@ -132,6 +140,72 @@ test("rejects external, SRV, multi-host, and unspecified database targets", asyn
   for (const uri of unsafeUris) assert.throws(() => validateTestMongoUri(uri), /signalist_test/);
   assert.equal(validateTestMongoUri("mongodb://localhost:27017/signalist_test?replicaSet=rs0"), "mongodb://localhost:27017/signalist_test?replicaSet=rs0");
   assert.equal(validateTestMongoUri("mongodb://[::1]:27017/signalist_test?replicaSet=rs0"), "mongodb://[::1]:27017/signalist_test?replicaSet=rs0");
+});
+
+test("Atlas SRV URI requires explicit opt-in and the exact database", async (t) => {
+  const connect = t.mock.method(mongoose, "connect", async () => mongoose);
+  await withDatabaseEnvironment(VALID_ATLAS_URI, async () => {
+    await assert.rejects(connectToTestDatabase(), /signalist_test/);
+  });
+  await withDatabaseEnvironment(VALID_ATLAS_URI, async () => {
+    assert.equal(validateTestMongoUri(VALID_ATLAS_URI), VALID_ATLAS_URI);
+  }, true);
+  await withDatabaseEnvironment(VALID_ATLAS_URI.replace("signalist_test", "signalist_other"), async () => {
+    await assert.rejects(connectToTestDatabase(), /signalist_test/);
+  }, true);
+  assert.equal(connect.mock.callCount(), 0);
+});
+
+test("Atlas opt-in does not allow missing, malformed, or pathless URIs", async (t) => {
+  const connect = t.mock.method(mongoose, "connect", async () => mongoose);
+  for (const uri of [undefined, "not a MongoDB URI", "mongodb+srv://cluster0.example.mongodb.net"]) {
+    await withDatabaseEnvironment(uri, async () => {
+      await assert.rejects(connectToTestDatabase(), /signalist_test/);
+    }, true);
+  }
+  assert.equal(connect.mock.callCount(), 0);
+});
+
+test("Atlas URI cannot reuse the development target across query variants or dbName overrides", async () => {
+  const previousDevelopmentUri = process.env.MONGODB_URI;
+  try {
+    const developmentUris = [
+      "mongodb+srv://different-user:secret@cluster0.example.mongodb.net/signalist_test?appName=dev&retryWrites=true&w=majority",
+      "mongodb+srv://different-user:secret@cluster0.example.mongodb.net/?dbName=signalist_test",
+      "mongodb+srv://different-user:secret@cluster0.example.mongodb.net/signalist%5Ftest",
+    ];
+    for (const developmentUri of developmentUris) {
+      process.env.MONGODB_URI = developmentUri;
+      await withDatabaseEnvironment(VALID_ATLAS_URI, async () => {
+        assert.throws(() => validateTestMongoUri(VALID_ATLAS_URI), /signalist_test/);
+      }, true);
+    }
+  } finally {
+    if (previousDevelopmentUri === undefined) delete process.env.MONGODB_URI;
+    else process.env.MONGODB_URI = previousDevelopmentUri;
+  }
+});
+
+test("Atlas validation errors do not expose credentials or hostname", async () => {
+  await withDatabaseEnvironment("mongodb+srv://atlas-user:atlas%40password@cluster0.example.mongodb.net/signalist_prod", async () => {
+    assert.throws(() => validateTestMongoUri(process.env.MONGODB_TEST_URI), (error: unknown) => {
+      assert(error instanceof Error);
+      assert.match(error.message, /signalist_test/);
+      assert.doesNotMatch(error.message, /atlas-user|atlas%40password|cluster0\.example|signalist_prod/);
+      return true;
+    });
+  }, true);
+});
+
+test("local loopback replica-set URI remains valid without Atlas opt-in", () => {
+  const previousDevelopmentUri = process.env.MONGODB_URI;
+  process.env.MONGODB_URI = "mongodb://dev-user:dev-password@localhost:27017/signalist_dev";
+  try {
+    assert.equal(validateTestMongoUri(VALID_TEST_URI), VALID_TEST_URI);
+  } finally {
+    if (previousDevelopmentUri === undefined) delete process.env.MONGODB_URI;
+    else process.env.MONGODB_URI = previousDevelopmentUri;
+  }
 });
 
 test("valid URI is connected with the explicit test database name", async (t) => {
@@ -255,6 +329,44 @@ test("classifies replica-set transaction readiness conservatively", () => {
   }), {
     kind: "not_ready",
     reason: "not_single_node_local_replica_set",
+  });
+});
+
+test("classifies Atlas replica-set and router readiness without weakening local checks", () => {
+  const atlasReplicaSet = {
+    setName: "atlas-rs",
+    hosts: [
+      "cluster0-shard-00-00.example.mongodb.net:27017",
+      "cluster0-shard-00-01.example.mongodb.net:27017",
+      "cluster0-shard-00-02.example.mongodb.net:27017",
+    ],
+    me: "cluster0-shard-00-00.example.mongodb.net:27017",
+    logicalSessionTimeoutMinutes: 30,
+    isWritablePrimary: true,
+    maxWireVersion: 17,
+  };
+  assert.deepEqual(classifyTestDatabaseTopology(atlasReplicaSet, "atlas"), {
+    kind: "ready",
+    replicaSetName: "atlas-rs",
+    maxWireVersion: 17,
+  });
+  assert.deepEqual(classifyTestDatabaseTopology({
+    msg: "isdbgrid",
+    logicalSessionTimeoutMinutes: 30,
+    isWritablePrimary: true,
+    maxWireVersion: 17,
+  }, "atlas"), {
+    kind: "ready",
+    topology: "router",
+    maxWireVersion: 17,
+  });
+  assert.deepEqual(classifyTestDatabaseTopology({
+    ...atlasReplicaSet,
+    hosts: ["db.example.test:27017"],
+    me: "db.example.test:27017",
+  }, "atlas"), {
+    kind: "not_ready",
+    reason: "atlas_topology_not_verified",
   });
 });
 

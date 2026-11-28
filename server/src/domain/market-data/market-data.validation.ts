@@ -7,6 +7,7 @@ import {
   type HistoricalDataMode,
   type HistoricalInterval,
   type InstrumentIdentity,
+  type MarketDataPriceEvent,
   type NormalizedQuote,
   type QuoteStaleReason,
   type UnavailableQuote,
@@ -668,6 +669,47 @@ export function validateHistoricalCandle(value: unknown):
       ...(providerInstrumentId === undefined ? {} : { providerInstrumentId }),
       dataMode: value.dataMode,
       freshness: value.freshness as HistoricalFreshness,
+    },
+  };
+}
+
+export function validateMarketDataPriceEvent(value: unknown):
+  | { success: true; event: MarketDataPriceEvent }
+  | { success: false; error: string } {
+  if (!isRecord(value)) return { success: false, error: "invalid_price_event" };
+  const instrument = validateInstrumentIdentity(value.instrument);
+  if (!instrument.success) return { success: false, error: "invalid_instrument_identity" };
+  if (value.currency !== "INR") return { success: false, error: "invalid_currency" };
+  if (!isPositiveSafeInteger(value.pricePaise)) return { success: false, error: "invalid_price" };
+  const providerAt = validateCanonicalTimestamp(value.providerAt);
+  const receivedAt = validateCanonicalTimestamp(value.receivedAt);
+  if (!providerAt.success || !receivedAt.success || providerAt.timestamp.getTime() > receivedAt.timestamp.getTime()) {
+    return { success: false, error: "invalid_timestamp" };
+  }
+  const providerId = validateProviderId(value.providerId);
+  if (!providerId) return { success: false, error: "invalid_provider" };
+  const providerInstrumentId = value.providerInstrumentId === undefined
+    ? undefined
+    : validateProviderId(value.providerInstrumentId);
+  if (value.providerInstrumentId !== undefined && !providerInstrumentId) {
+    return { success: false, error: "invalid_provider_instrument" };
+  }
+  if (!validateDataMode(value.dataMode)) return { success: false, error: "invalid_data_mode" };
+  if (typeof value.eventId !== "string" || value.eventId.trim().length === 0 || value.eventId.length > 256) {
+    return { success: false, error: "invalid_event_id" };
+  }
+  return {
+    success: true,
+    event: {
+      instrument: instrument.instrument,
+      currency: "INR",
+      pricePaise: value.pricePaise,
+      providerAt: new Date(providerAt.timestamp.getTime()),
+      receivedAt: new Date(receivedAt.timestamp.getTime()),
+      providerId,
+      ...(providerInstrumentId === undefined ? {} : { providerInstrumentId }),
+      dataMode: value.dataMode,
+      eventId: value.eventId.trim(),
     },
   };
 }

@@ -30,12 +30,19 @@ test("portfolio initialization persists correctly in MongoDB", async (context) =
   ];
   let database: Awaited<ReturnType<typeof connectToTestDatabase>> | undefined;
   const ownsTestConnection = mongoose.connection.readyState === 0;
+  let cleanupAuthorized = false;
   let testFailure: unknown;
   let hasTestFailure = false;
 
   try {
     assert.equal(ownsTestConnection, true, "The test requires an unused default Mongoose connection.");
     database = await connectToTestDatabase();
+    const preexistingOwners = await Portfolio.find({ userId: { $in: userIds } })
+      .select({ userId: 1 })
+      .lean()
+      .exec();
+    assert.deepEqual(preexistingOwners, [], "The unique run namespace must be unused before creating test data.");
+    cleanupAuthorized = true;
     await prepareTestDatabase();
 
     await context.test("creates and persists the starting portfolio", async () => {
@@ -149,7 +156,7 @@ test("portfolio initialization persists correctly in MongoDB", async (context) =
     throw error;
   } finally {
     const cleanupErrors: unknown[] = [];
-    if (database) {
+    if (database && cleanupAuthorized) {
       try {
         await Portfolio.deleteMany({ userId: { $in: userIds } }).exec();
       } catch (error) {

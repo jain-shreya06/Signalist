@@ -149,6 +149,14 @@ TradeSchema.index(
   { userId: 1, executedAt: -1 },
   { name: "idx_trades_user_executedAt" },
 );
+TradeSchema.index(
+  { userId: 1, executedAt: -1, _id: -1 },
+  { name: "idx_trades_history_user_executedAt_id" },
+);
+TradeSchema.index(
+  { userId: 1, exchange: 1, symbol: 1, executedAt: -1, _id: -1 },
+  { name: "idx_trades_history_user_instrument_executedAt_id" },
+);
 
 export const Trade: Model<TradeDocument> =
   (models.Trade as Model<TradeDocument> | undefined) ??

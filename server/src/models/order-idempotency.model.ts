@@ -1,7 +1,7 @@
-import { Schema, model, models, type ClientSession, type Document, type Model } from "mongoose";
+import { Schema, model, models, Types, type ClientSession, type Document, type Model } from "mongoose";
 import { isValidIdempotencyKey } from "../domain/order-idempotency.js";
 
-export const IDEMPOTENCY_STATES = ["in_progress", "completed", "rejected"] as const;
+export const IDEMPOTENCY_STATES = ["in_progress", "completed", "rejected", "uncertain"] as const;
 export type IdempotencyState = (typeof IDEMPOTENCY_STATES)[number];
 
 export interface OrderIdempotencyDocument extends Document {
@@ -9,6 +9,8 @@ export interface OrderIdempotencyDocument extends Document {
   idempotencyKey: string;
   requestFingerprint: string;
   status: IdempotencyState;
+  attemptToken?: string;
+  leaseExpiresAt?: Date | null;
   resultReference?: string;
   rejectionCode?: string;
   finalizedAt: Date | null;
@@ -22,6 +24,8 @@ export type OrderIdempotencyRecord = Readonly<{
   idempotencyKey: string;
   requestFingerprint: string;
   status: IdempotencyState;
+  attemptToken: string | null;
+  leaseExpiresAt: Date | null;
   resultReference?: string;
   rejectionCode?: string;
   finalizedAt: Date | null;
@@ -52,6 +56,8 @@ export const OrderIdempotencySchema = new Schema<OrderIdempotencyDocument>(
       match: fingerprintPattern,
     },
     status: { type: String, required: true, enum: IDEMPOTENCY_STATES },
+    attemptToken: { type: String, required: false, match: /^[a-f0-9]{32}$/ },
+    leaseExpiresAt: { type: Date, default: null },
     resultReference: {
       type: String,
       validate: {
@@ -96,6 +102,8 @@ function toRecord(document: OrderIdempotencyDocument): OrderIdempotencyRecord {
     idempotencyKey: document.idempotencyKey,
     requestFingerprint: document.requestFingerprint,
     status: document.status,
+    attemptToken: typeof document.attemptToken === "string" ? document.attemptToken : null,
+    leaseExpiresAt: document.leaseExpiresAt instanceof Date ? document.leaseExpiresAt : null,
     ...(document.resultReference === undefined ? {} : { resultReference: document.resultReference }),
     ...(document.rejectionCode === undefined ? {} : { rejectionCode: document.rejectionCode }),
     finalizedAt: document.finalizedAt instanceof Date ? document.finalizedAt : null,
@@ -106,7 +114,7 @@ function toRecord(document: OrderIdempotencyDocument): OrderIdempotencyRecord {
 
 export type NewOrderIdempotencyRecord = Pick<
   OrderIdempotencyRecord,
-  "userId" | "idempotencyKey" | "requestFingerprint"
+  "userId" | "idempotencyKey" | "requestFingerprint" | "attemptToken" | "leaseExpiresAt"
 >;
 
 export type IdempotencyFinalState = Readonly<{
@@ -145,25 +153,104 @@ export const orderIdempotencyRepository = {
   },
 
   async finalize(
-    record: Pick<OrderIdempotencyRecord, "recordId" | "userId" | "requestFingerprint">,
+    record: Pick<OrderIdempotencyRecord, "recordId" | "userId" | "requestFingerprint" | "attemptToken">,
     finalState: IdempotencyFinalState,
     session?: ClientSession,
     finalizedAt: Date = new Date(),
   ): Promise<boolean> {
-    if (!(finalizedAt instanceof Date) || !Number.isSafeInteger(finalizedAt.getTime())) return false;
-    const options = session
-      ? { session, runValidators: true }
-      : { runValidators: true, w: "majority" };
-    const update = await OrderIdempotencyRecordModel.updateOne(
+    if (!Types.ObjectId.isValid(record.recordId) || !record.attemptToken ||
+      !(finalizedAt instanceof Date) || !Number.isSafeInteger(finalizedAt.getTime())) return false;
+    const filter = {
+      _id: new Types.ObjectId(record.recordId),
+      userId: record.userId,
+      requestFingerprint: record.requestFingerprint,
+      attemptToken: record.attemptToken,
+      status: "in_progress",
+    };
+    const updateFields = { ...finalState, finalizedAt, leaseExpiresAt: null, updatedAt: finalizedAt };
+    const update = session
+      ? await OrderIdempotencyRecordModel.updateOne(filter, { $set: updateFields }, { session, runValidators: true }).exec()
+      : await OrderIdempotencyRecordModel.collection.updateOne(filter, { $set: updateFields }, { writeConcern: { w: "majority" } });
+    return update.modifiedCount === 1;
+  },
+  async reclaim(
+    record: Pick<OrderIdempotencyRecord, "recordId" | "userId" | "idempotencyKey" | "requestFingerprint" | "attemptToken">,
+    attemptToken: string,
+    leaseExpiresAt: Date,
+    now: Date,
+  ): Promise<boolean> {
+    if (!Types.ObjectId.isValid(record.recordId) || !record.attemptToken ||
+      !Number.isSafeInteger(leaseExpiresAt.getTime()) || !Number.isSafeInteger(now.getTime())) return false;
+    const update = await OrderIdempotencyRecordModel.collection.updateOne(
       {
-        _id: record.recordId,
+        _id: new Types.ObjectId(record.recordId),
         userId: record.userId,
+        idempotencyKey: record.idempotencyKey,
         requestFingerprint: record.requestFingerprint,
         status: "in_progress",
+        attemptToken: record.attemptToken,
+        leaseExpiresAt: { $lte: now },
       },
-      { $set: { ...finalState, finalizedAt } },
-      options,
-    ).exec();
+      { $set: { attemptToken, leaseExpiresAt, updatedAt: now } },
+      { writeConcern: { w: "majority" } },
+    );
+    return update.modifiedCount === 1;
+  },
+  async renew(
+    claim: Pick<OrderIdempotencyRecord, "recordId" | "userId" | "requestFingerprint" | "attemptToken">,
+    leaseExpiresAt: Date,
+    now: Date,
+  ): Promise<boolean> {
+    if (!Types.ObjectId.isValid(claim.recordId) || !claim.attemptToken ||
+      !Number.isSafeInteger(leaseExpiresAt.getTime()) || !Number.isSafeInteger(now.getTime())) return false;
+    const update = await OrderIdempotencyRecordModel.collection.updateOne(
+      {
+        _id: new Types.ObjectId(claim.recordId),
+        userId: claim.userId,
+        requestFingerprint: claim.requestFingerprint,
+        attemptToken: claim.attemptToken,
+        status: "in_progress",
+        leaseExpiresAt: { $gt: now },
+      },
+      { $set: { leaseExpiresAt, updatedAt: now } },
+      { writeConcern: { w: "majority" } },
+    );
+    return update.modifiedCount === 1;
+  },
+  async makeRetryable(
+    claim: Pick<OrderIdempotencyRecord, "recordId" | "userId" | "requestFingerprint" | "attemptToken">,
+    now: Date,
+  ): Promise<boolean> {
+    if (!Types.ObjectId.isValid(claim.recordId) || !claim.attemptToken || !Number.isSafeInteger(now.getTime())) return false;
+    const update = await OrderIdempotencyRecordModel.collection.updateOne(
+      {
+        _id: new Types.ObjectId(claim.recordId),
+        userId: claim.userId,
+        requestFingerprint: claim.requestFingerprint,
+        attemptToken: claim.attemptToken,
+        status: "in_progress",
+      },
+      { $set: { leaseExpiresAt: now, updatedAt: now } },
+      { writeConcern: { w: "majority" } },
+    );
+    return update.modifiedCount === 1;
+  },
+  async markUncertain(
+    claim: Pick<OrderIdempotencyRecord, "recordId" | "userId" | "requestFingerprint" | "attemptToken">,
+    now: Date,
+  ): Promise<boolean> {
+    if (!Types.ObjectId.isValid(claim.recordId) || !claim.attemptToken || !Number.isSafeInteger(now.getTime())) return false;
+    const update = await OrderIdempotencyRecordModel.collection.updateOne(
+      {
+        _id: new Types.ObjectId(claim.recordId),
+        userId: claim.userId,
+        requestFingerprint: claim.requestFingerprint,
+        attemptToken: claim.attemptToken,
+        status: "in_progress",
+      },
+      { $set: { status: "uncertain", leaseExpiresAt: null, updatedAt: now } },
+      { writeConcern: { w: "majority" } },
+    );
     return update.modifiedCount === 1;
   },
 };

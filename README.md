@@ -11,8 +11,9 @@ The active client currently provides:
 - Account sign-up, sign-in, session-protected pages, account details, and sign-out.
 - A virtual portfolio cash summary. New portfolios start with ₹10,00,000; initializing an existing portfolio does not credit the starting balance again.
 - NSE/BSE instrument selection with quote and historical-data views, including unavailable/error states.
+- Authenticated limit, SELL stop-loss, and BUY-entry bracket order forms with integer-paise prices, idempotent submission, reservations, cancellation, and on-demand expiry handling. Bracket exits remain inactive; parent-fill activation, trigger evaluation, and OCO execution are not implemented. See `server/docs/day-2-task-7-limit-orders.md`, `server/docs/day-2-task-8-stop-loss-orders.md`, and `server/docs/day-2-task-9-bracket-orders.md`.
 
-The server also contains portfolio and market-data APIs plus BUY/SELL execution services and order APIs. The client does **not** currently provide a BUY/SELL form, holdings view, or order/trade history view.
+The server also contains portfolio and market-data APIs plus BUY/SELL market-execution services and order APIs. The client does **not** currently provide a market-order form, holdings view, or trade-history view. Limit and stop-loss orders are not automatically triggered or filled, and bracket children are not activated or executed; see the Day 2 order documentation under `server/docs`.
 
 ## Market-data and trading limitations
 

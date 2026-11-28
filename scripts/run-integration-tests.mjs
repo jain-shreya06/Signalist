@@ -20,6 +20,7 @@ export const REQUIRED_SUPPORT_FILES = [
   "server/src/test-database-readiness.ts",
   "server/src/test-database.ts",
 ];
+const ATLAS_TEST_OPT_IN = "SIGNALIST_ATLAS_TESTS";
 
 const TEST_DIRECTORY = "tests/integration";
 const TEST_FILE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*\.test\.ts$/;
@@ -170,13 +171,14 @@ async function loadManifest(projectRoot) {
   return parseIntegrationManifest(contents);
 }
 
-function makeChildEnvironment(testUri) {
+export function makeIntegrationChildEnvironment(testUri) {
   const env = {};
   for (const key of ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR"]) {
     if (process.env[key] !== undefined) env[key] = process.env[key];
   }
   env.MONGODB_TEST_URI = testUri;
   env.SIGNALIST_INTEGRATION_TESTS = "true";
+  if (process.env[ATLAS_TEST_OPT_IN] === "true") env[ATLAS_TEST_OPT_IN] = "true";
   return env;
 }
 
@@ -184,7 +186,7 @@ function checkDatabaseReadiness(projectRoot, testUri) {
   const result = spawnSync(
     process.execPath,
     ["--import", "tsx", "scripts/test-db.mjs"],
-    { cwd: projectRoot, env: makeChildEnvironment(testUri), stdio: "inherit" },
+    { cwd: projectRoot, env: makeIntegrationChildEnvironment(testUri), stdio: "inherit" },
   );
   if (result.error) fail(`Unable to start the integration database readiness check (${result.error.name}).`);
   return result.status === 0;
@@ -192,12 +194,12 @@ function checkDatabaseReadiness(projectRoot, testUri) {
 
 function executeApprovedTests(testFiles, projectRoot, testUri) {
   console.log("Integration approval: manifest paths and SHA-256 hashes verified.");
-  console.log("Database selection: a loopback-only URI and replica-set readiness check validated signalist_test.");
+  console.log("Database selection: the validated test-only URI and topology check target signalist_test.");
   console.log("Execution model: approved tests are trusted JavaScript, not sandboxed code.");
   const result = spawnSync(
     process.execPath,
     ["--import", "tsx", "--test", "--test-concurrency=1", ...testFiles],
-    { cwd: projectRoot, env: makeChildEnvironment(testUri), stdio: "inherit" },
+    { cwd: projectRoot, env: makeIntegrationChildEnvironment(testUri), stdio: "inherit" },
   );
   if (result.error) fail(`Unable to start the integration test runner (${result.error.name}).`);
   return result.status ?? 1;

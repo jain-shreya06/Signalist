@@ -1,6 +1,7 @@
 import {
   connectToTestDatabase,
   disconnectFromTestDatabase,
+  getTestMongoTarget,
   inspectTestDatabaseTopology,
   TEST_DATABASE_NAME,
   validateTestMongoUri,
@@ -8,10 +9,12 @@ import {
 
 async function main() {
   process.env.SIGNALIST_INTEGRATION_TESTS = 'true';
+  let target;
   try {
     validateTestMongoUri(process.env.MONGODB_TEST_URI);
+    target = getTestMongoTarget(process.env.MONGODB_TEST_URI);
   } catch {
-    console.error('WRONG OR UNVERIFIED TARGET: MONGODB_TEST_URI must identify the local signalist_test database.');
+    console.error('WRONG OR UNVERIFIED TARGET: MONGODB_TEST_URI must identify signalist_test; Atlas requires explicit opt-in.');
     return 1;
   }
 
@@ -24,14 +27,17 @@ async function main() {
       return 1;
     }
     if (topology.kind === 'not_ready') {
-      console.error(`TOPOLOGY NOT SUITABLE: ${topology.reason}. A transaction-capable replica set is required.`);
+      console.error(`TOPOLOGY NOT SUITABLE: ${topology.reason}. A transaction-capable MongoDB topology is required.`);
       return 1;
     }
     const elapsed = Date.now() - startedAt;
-    console.log(`READY: local integration database [db="${TEST_DATABASE_NAME}", replicaSet="${topology.replicaSetName}", maxWireVersion=${topology.maxWireVersion}, time=${elapsed}ms]`);
+    const topologyLabel = "replicaSetName" in topology
+      ? `replicaSet="${topology.replicaSetName}"`
+      : `topology="${topology.topology}"`;
+    console.log(`READY: ${target} integration database [db="${TEST_DATABASE_NAME}", ${topologyLabel}, maxWireVersion=${topology.maxWireVersion}, time=${elapsed}ms]`);
     return 0;
   } catch {
-    console.error('CONNECTION FAILED: Unable to connect to the validated local integration database.');
+    console.error('CONNECTION FAILED: Unable to connect to the validated integration test database.');
     return 1;
   } finally {
     try {

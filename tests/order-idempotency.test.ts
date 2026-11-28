@@ -80,7 +80,7 @@ class MemoryIdempotencyRepository {
   }
 
   async finalize(
-    claim: Pick<IdempotencyClaim, "recordId" | "userId" | "requestFingerprint">,
+    claim: Pick<IdempotencyClaim, "recordId" | "userId" | "requestFingerprint" | "attemptToken">,
     finalState: IdempotencyFinalState,
   ): Promise<boolean> {
     this.finalizeCalls += 1;
@@ -90,6 +90,7 @@ class MemoryIdempotencyRepository {
       !record ||
       record.recordId !== claim.recordId ||
       record.requestFingerprint !== claim.requestFingerprint ||
+      record.attemptToken !== claim.attemptToken ||
       record.status !== "in_progress"
     ) return false;
     this.records.set(identity, {
@@ -100,12 +101,70 @@ class MemoryIdempotencyRepository {
     });
     return true;
   }
+
+  async reclaim(
+    record: Pick<OrderIdempotencyRecord, "recordId" | "userId" | "idempotencyKey" | "requestFingerprint" | "attemptToken">,
+    attemptToken: string,
+    leaseExpiresAt: Date,
+    now: Date,
+  ): Promise<boolean> {
+    const identity = this.identity(record.userId, record.idempotencyKey);
+    const current = this.records.get(identity);
+    if (!current || current.recordId !== record.recordId || current.status !== "in_progress" ||
+      current.attemptToken !== record.attemptToken || !current.leaseExpiresAt || current.leaseExpiresAt > now) return false;
+    this.records.set(identity, { ...current, attemptToken, leaseExpiresAt });
+    return true;
+  }
+
+  async renew(
+    claim: Pick<IdempotencyClaim, "recordId" | "userId" | "requestFingerprint" | "attemptToken">,
+    leaseExpiresAt: Date,
+    now: Date,
+  ): Promise<boolean> {
+    const identity = this.identity(claim.userId, KEY);
+    const current = this.records.get(identity);
+    if (!current || current.recordId !== claim.recordId || current.status !== "in_progress" ||
+      current.attemptToken !== claim.attemptToken || !current.leaseExpiresAt || current.leaseExpiresAt <= now) return false;
+    this.records.set(identity, { ...current, leaseExpiresAt });
+    return true;
+  }
+
+  async makeRetryable(
+    claim: Pick<IdempotencyClaim, "recordId" | "userId" | "requestFingerprint" | "attemptToken">,
+    now: Date,
+  ): Promise<boolean> {
+    const identity = this.identity(claim.userId, KEY);
+    const current = this.records.get(identity);
+    if (!current || current.recordId !== claim.recordId || current.status !== "in_progress" ||
+      current.attemptToken !== claim.attemptToken) return false;
+    this.records.set(identity, { ...current, leaseExpiresAt: now });
+    return true;
+  }
+
+  async markUncertain(
+    claim: Pick<IdempotencyClaim, "recordId" | "userId" | "requestFingerprint" | "attemptToken">,
+    _now: Date,
+  ): Promise<boolean> {
+    const identity = this.identity(claim.userId, KEY);
+    const current = this.records.get(identity);
+    if (!current || current.recordId !== claim.recordId || current.status !== "in_progress" ||
+      current.attemptToken !== claim.attemptToken) return false;
+    this.records.set(identity, { ...current, status: "uncertain", leaseExpiresAt: null });
+    return true;
+  }
 }
 
 function setup(repository = new MemoryIdempotencyRepository()) {
+  let now = new Date(CLAIM_CREATED_AT);
   return {
     repository,
-    service: createOrderIdempotencyService({ repository }),
+    service: createOrderIdempotencyService({
+      repository,
+      now: () => new Date(now),
+      leaseMilliseconds: 1_000,
+      heartbeatMilliseconds: 200,
+    }),
+    setNow(value: Date) { now = new Date(value); },
   };
 }
 
@@ -166,6 +225,8 @@ test("declares the unique user-and-key index and required persistent claim field
   assert.deepEqual(index[0], { userId: 1, idempotencyKey: 1 });
   assert.equal(index[1].unique, true);
   assert.equal(OrderIdempotencySchema.options.collection, "order_idempotency");
+  assert.ok(OrderIdempotencySchema.path("attemptToken"));
+  assert.ok(OrderIdempotencySchema.path("leaseExpiresAt"));
 });
 
 test("persists a new claim and confirms index initialization before claiming", async () => {
@@ -348,15 +409,62 @@ test("persistence and index failures never produce a successful claim", async ()
   });
 });
 
-test("an abandoned in-progress claim remains blocked without lease takeover", async () => {
-  const { service, repository } = setup();
-  await service.claim("auth-user-a", KEY, VALID_REQUEST);
+test("known rollback or unsupported transaction makes only its own claim safely retryable", async () => {
+  for (const outcome of ["known rollback", "unsupported transaction"] as const) {
+    const { service, setNow } = setup();
+    const first = await service.claim("auth-user-a", KEY, VALID_REQUEST);
+    assert.equal(first.kind, "claimed", outcome);
+    if (first.kind !== "claimed") continue;
+
+    assert.deepEqual(await service.makeRetryable(first.claim), { kind: "finalized" }, outcome);
+    const retry = await service.claim("auth-user-a", KEY, VALID_REQUEST);
+    assert.equal(retry.kind, "claimed", outcome);
+    if (retry.kind === "claimed") assert.notEqual(retry.claim.attemptToken, first.claim.attemptToken, outcome);
+    setNow(new Date(CLAIM_CREATED_AT.getTime() + 2_000));
+  }
+});
+
+test("an abandoned attempt after process interruption can be reclaimed with a new fencing token", async () => {
+  const { service, repository, setNow } = setup();
+  const original = await service.claim("auth-user-a", KEY, VALID_REQUEST);
+  assert.equal(original.kind, "claimed");
+  if (original.kind !== "claimed") return;
   const identity = "auth-user-a\u0000" + KEY;
-  const oldRecord = repository.records.get(identity);
-  assert.ok(oldRecord);
-  await service.claim("auth-user-a", KEY, VALID_REQUEST);
-  assert.equal(repository.records.get(identity)?.status, "in_progress");
-  assert.equal(repository.createCalls, 1);
+  setNow(new Date(CLAIM_CREATED_AT.getTime() + 1_001));
+  const recovered = await service.claim("auth-user-a", KEY, VALID_REQUEST);
+  assert.equal(recovered.kind, "claimed");
+  if (recovered.kind !== "claimed") return;
+  assert.notEqual(recovered.claim.attemptToken, original.claim.attemptToken);
+  assert.deepEqual(await service.markCompleted(original.claim, "stale-order"), { kind: "state_conflict" });
+  assert.deepEqual(await service.markCompleted(recovered.claim, "recovered-order"), { kind: "finalized" });
+  assert.equal(repository.records.get(identity)?.resultReference, "recovered-order");
+});
+
+test("a live heartbeat keeps a request claim owned while another same-key request races", async () => {
+  const { service, setNow } = setup();
+  const active = await service.claim("auth-user-a", KEY, VALID_REQUEST);
+  assert.equal(active.kind, "claimed");
+  if (active.kind !== "claimed") return;
+
+  setNow(new Date(CLAIM_CREATED_AT.getTime() + 900));
+  assert.equal(await service.renewClaim(active.claim), true);
+  setNow(new Date(CLAIM_CREATED_AT.getTime() + 1_000));
+  const concurrent = await service.claim("auth-user-a", KEY, VALID_REQUEST);
+  assert.deepEqual(concurrent, { kind: "in_progress", source: "existing_record" });
+});
+
+test("an unknown transaction outcome is never lease-recovered without proof", async () => {
+  const { service, repository, setNow } = setup();
+  const claim = await service.claim("auth-user-a", KEY, VALID_REQUEST);
+  assert.equal(claim.kind, "claimed");
+  if (claim.kind !== "claimed") return;
+  assert.deepEqual(await service.markUncertain(claim.claim), { kind: "finalized" });
+  setNow(new Date(CLAIM_CREATED_AT.getTime() + 10_000));
+  assert.deepEqual(await service.claim("auth-user-a", KEY, VALID_REQUEST), {
+    kind: "in_progress",
+    source: "existing_record",
+  });
+  assert.equal(repository.records.get("auth-user-a\u0000" + KEY)?.status, "uncertain");
 });
 
 test("a user's key is isolated and does not reveal another user's operation", async () => {

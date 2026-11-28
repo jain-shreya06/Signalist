@@ -5,12 +5,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
+  makeIntegrationChildEnvironment,
   parseIntegrationManifest,
   REQUIRED_SUPPORT_FILES,
   runIntegrationTests,
 } from "../scripts/run-integration-tests.mjs";
+import { ATLAS_TEST_OPT_IN } from "../server/src/test-database.ts";
 
 const VALID_URI = "mongodb://test-user:test-password@127.0.0.1:27017/signalist_test?retryWrites=true";
+const VALID_ATLAS_URI = "mongodb+srv://atlas-user:atlas%40password@cluster0.example.mongodb.net/signalist_test?retryWrites=true&w=majority";
 const TEST_PATH = "tests/integration/portfolio.integration.test.ts";
 const FIXTURE_FILES = new Map([
   ["scripts/test-db.mjs", "export const fixtureReadiness = true;\n"],
@@ -156,6 +159,43 @@ test("does not fall back to MONGODB_URI", async (t) => {
   }
 });
 
+test("Atlas runner requires opt-in and forwards only the explicit Atlas flag", async (t) => {
+  const fixture = await makeProject(t);
+  const previousAtlasOptIn = process.env[ATLAS_TEST_OPT_IN];
+  let readinessChecks = 0;
+  let executions = 0;
+  delete process.env[ATLAS_TEST_OPT_IN];
+  try {
+    await assert.rejects(
+      runIntegrationTests({
+        projectRoot: fixture.root,
+        testUri: VALID_ATLAS_URI,
+        checkDatabase: () => { readinessChecks += 1; return true; },
+        execute: () => { executions += 1; return 0; },
+      }),
+      /signalist_test/,
+    );
+    assert.equal(readinessChecks, 0);
+    assert.equal(executions, 0);
+
+    process.env[ATLAS_TEST_OPT_IN] = "true";
+    const result = await runIntegrationTests({
+      projectRoot: fixture.root,
+      testUri: VALID_ATLAS_URI,
+      checkDatabase: () => { readinessChecks += 1; return true; },
+      execute: () => { executions += 1; return 0; },
+    });
+    assert.equal(result, 0);
+    assert.equal(readinessChecks, 1);
+    assert.equal(executions, 1);
+    assert.equal(makeIntegrationChildEnvironment(VALID_ATLAS_URI)[ATLAS_TEST_OPT_IN], "true");
+    assert.equal(makeIntegrationChildEnvironment(VALID_ATLAS_URI).MONGODB_URI, undefined);
+  } finally {
+    if (previousAtlasOptIn === undefined) delete process.env[ATLAS_TEST_OPT_IN];
+    else process.env[ATLAS_TEST_OPT_IN] = previousAtlasOptIn;
+  }
+});
+
 test("verifies listed hashes and sends only approved test paths to the executor", async (t) => {
   const fixture = await makeProject(t);
   let executedFiles: string[] = [];
@@ -202,4 +242,10 @@ test("refuses to execute approved tests when topology readiness fails", async (t
 test("runner does not import dotenv, app bootstrap, or development database connector", async () => {
   const source = await readFile(new URL("../scripts/run-integration-tests.mjs", import.meta.url), "utf8");
   assert.doesNotMatch(source, /dotenv|server\/src\/(?:app|index|database)\.ts/);
+});
+
+test("test database helper never drops a database or collection", async () => {
+  const source = await readFile(new URL("../server/src/test-database.ts", import.meta.url), "utf8");
+  assert.match(source, /Database-wide test resets are disabled/);
+  assert.doesNotMatch(source, /dropDatabase|dropCollection|dropIndexes|syncIndexes/);
 });

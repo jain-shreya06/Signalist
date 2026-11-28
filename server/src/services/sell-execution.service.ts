@@ -26,6 +26,7 @@ import {
 import { fillPendingOrderForCoordinatedExecution } from "./order-lifecycle.internal.js";
 import { portfolioPersistence, type PortfolioCashMutationResult } from "./portfolio-persistence.service.js";
 import { positionPersistence, type PositionMutationResult } from "./position-persistence.service.js";
+import { limitOrderService } from "./limit-order-persistence.service.js";
 
 const OBJECT_ID_PATTERN = /^[a-f0-9]{24}$/i;
 const REJECTION_CODE_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
@@ -89,6 +90,9 @@ export type SellExecutionDependencies = Readonly<{
     idempotencyKey: unknown,
     request: unknown,
   ) => Promise<IdempotencyClaimResult>;
+  startClaimHeartbeat?: (claim: IdempotencyClaim) => () => void;
+  makeClaimRetryable?: (claim: IdempotencyClaim) => Promise<IdempotencyFinalizationResult>;
+  markClaimUncertain?: (claim: IdempotencyClaim) => Promise<IdempotencyFinalizationResult>;
   evaluateEligibility: (request: ValidatedMarketOrderRequest) => Promise<MarketOrderEligibilityResult>;
   revalidateSession: (eligibility: unknown) => Promise<MarketOrderEligibilityResult>;
   finalizeRejectedClaim: (
@@ -100,6 +104,7 @@ export type SellExecutionDependencies = Readonly<{
     input: { userId: unknown; orderId: unknown; eligibility: unknown },
     session: ClientSession,
   ) => Promise<OrderLifecycleExecutionResult>;
+  expirePendingOrdersInTransaction?: (userId: string, session: ClientSession) => Promise<void>;
   lifecycle: Readonly<{
     prepare: () => Promise<void>;
     createPendingOrderInTransaction: (
@@ -178,6 +183,19 @@ function isSafeRejectionCode(value: unknown): value is string {
 function transactionFailure(error: unknown): SellExecutionResult {
   if (error instanceof MongoTransactionError) return { kind: error.code };
   return { kind: "persistence_failure" };
+}
+
+async function updateClaimAfterTransactionFailure(
+  dependencies: Pick<SellExecutionDependencies, "makeClaimRetryable" | "markClaimUncertain">,
+  claim: IdempotencyClaim,
+  error: unknown,
+): Promise<void> {
+  if (!(error instanceof MongoTransactionError)) return;
+  if (error.code === "transaction_unsupported" || error.code === "transaction_unavailable" || error.code === "transaction_aborted") {
+    await dependencies.makeClaimRetryable?.(claim);
+  } else if (error.code === "transaction_commit_unknown" || error.code === "transaction_commit_failed") {
+    await dependencies.markClaimUncertain?.(claim);
+  }
 }
 
 function lifecycleFailure(result: OrderLifecycleResult | OrderLifecycleExecutionResult): SellExecutionResult {
@@ -294,6 +312,7 @@ export function createSellExecutionService(dependencies: SellExecutionDependenci
         }
         return { kind: "persistence_failure" };
       }
+      await updateClaimAfterTransactionFailure(dependencies, claim, error);
       return transactionFailure(error);
     }
   }
@@ -326,6 +345,8 @@ export function createSellExecutionService(dependencies: SellExecutionDependenci
       if (claimResult.kind !== "claimed") return { kind: "persistence_failure" };
       const claim = claimResult.claim;
       const userId = input.authenticatedUserId;
+      const stopHeartbeat = dependencies.startClaimHeartbeat?.(claim);
+      try {
 
       let eligibility: MarketOrderEligibilityResult;
       try {
@@ -354,6 +375,7 @@ export function createSellExecutionService(dependencies: SellExecutionDependenci
           dependencies.position.prepare(),
         ]);
       } catch {
+        await dependencies.makeClaimRetryable?.(claim);
         return { kind: "persistence_failure" };
       }
 
@@ -421,6 +443,8 @@ export function createSellExecutionService(dependencies: SellExecutionDependenci
             abortedResult = lifecycleFailure(created);
             throw new Error("SELL order creation failed.");
           }
+
+          await dependencies.expirePendingOrdersInTransaction?.(userId, session);
 
           let portfolio: PortfolioDocument | null;
           try {
@@ -584,14 +608,21 @@ export function createSellExecutionService(dependencies: SellExecutionDependenci
           };
         });
       } catch (error) {
+        const failure = transactionFailure(error);
+        await updateClaimAfterTransactionFailure(dependencies, claim, error);
+        if (failure.kind === "transaction_commit_unknown" || failure.kind === "transaction_commit_failed" ||
+          failure.kind === "transaction_unsupported" || failure.kind === "transaction_unavailable") return failure;
         if (rejectionAfterRollback) {
           return persistRejectedClaim(userId, request, claim, rejectionAfterRollback);
         }
         if (executionEvidenceExpired) {
           return persistRejectedClaim(userId, request, claim, "execution_evidence_invalidated");
         }
-        if (abortedResult) return abortedResult;
-        return transactionFailure(error);
+        if (abortedResult && abortedResult.kind !== "persistence_failure") return abortedResult;
+        return failure;
+      }
+      } finally {
+        stopHeartbeat?.();
       }
     },
   });
@@ -608,12 +639,17 @@ export function createPersistedSellExecutionService(
   return createSellExecutionService({
     claimIdempotency: (userId, idempotencyKey, request) =>
       orderIdempotencyService.claim(userId, idempotencyKey, request),
+    startClaimHeartbeat: (claim) => orderIdempotencyService.startHeartbeat(claim),
+    makeClaimRetryable: (claim) => orderIdempotencyService.makeRetryable(claim),
+    markClaimUncertain: (claim) => orderIdempotencyService.markUncertain(claim),
     evaluateEligibility: (request) => eligibilityService.evaluate(request),
     revalidateSession: (eligibility) => eligibilityService.revalidateSession(eligibility),
     finalizeRejectedClaim: (claim, rejectionCode) => orderIdempotencyService.markRejected(claim, rejectionCode),
     withTransaction: withMongoTransaction,
     fillPendingOrderInTransaction: (input, session) =>
       fillPendingOrderForCoordinatedExecution(orderLifecycle, input, session),
+    expirePendingOrdersInTransaction: (userId, session) =>
+      limitOrderService.expirePendingOrdersInTransaction(userId, session),
     lifecycle: orderLifecycle,
     portfolio: portfolioPersistence,
     position: positionPersistence,

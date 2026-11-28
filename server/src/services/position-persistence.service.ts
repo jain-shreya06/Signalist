@@ -22,7 +22,8 @@ export type PositionIdentity = Readonly<{
 }>;
 
 type PositionState = Readonly<{ quantity: number; costBasisPaise: number }>;
-type PositionUpdateExpectation = PositionState & Readonly<{ minimumQuantity?: number }>;
+type PositionUpdateExpectation = PositionState & Readonly<{ reservedQuantity?: number; minimumQuantity?: number }>;
+type PositionWriteState = PositionState & Readonly<{ reservedQuantity?: number }>;
 
 export type PositionMutationResult =
   | { kind: "created"; position: PositionState }
@@ -61,7 +62,7 @@ type PositionPersistenceDependencies = Readonly<{
   compareAndSet: (
     identity: PositionIdentity,
     expected: PositionUpdateExpectation,
-    next: PositionState,
+    next: PositionWriteState,
     session: ClientSession,
   ) => Promise<boolean>;
   deleteIfUnchanged: (
@@ -70,6 +71,11 @@ type PositionPersistenceDependencies = Readonly<{
     session: ClientSession,
   ) => Promise<boolean>;
 }>;
+
+function reservedQuantityOf(position: PositionDocument): number | null {
+  const value = position.reservedQuantity === undefined ? 0 : position.reservedQuantity;
+  return Number.isSafeInteger(value) && value >= 0 && value <= position.quantity ? value : null;
+}
 
 function normalizedIdentity(input: {
   userId: unknown;
@@ -178,6 +184,8 @@ export function createPositionPersistenceService(
         executionPricePaise: input.executionPricePaise,
       });
       if (!calculation.success) return { kind: "invalid_position_state" };
+      const reservedQuantity = current ? reservedQuantityOf(current) : 0;
+      if (reservedQuantity === null) return { kind: "invalid_position_state" };
 
       const next = {
         quantity: calculation.newQuantity,
@@ -195,7 +203,7 @@ export function createPositionPersistenceService(
 
       const updated = await dependencies.compareAndSet(
         identity,
-        { quantity: current.quantity, costBasisPaise: current.costBasisPaise },
+        { quantity: current.quantity, costBasisPaise: current.costBasisPaise, reservedQuantity },
         next,
         session,
       );
@@ -234,6 +242,8 @@ export function createPositionPersistenceService(
           ? { kind: "insufficient_quantity" }
           : { kind: "invalid_position_state" };
       }
+      const reservedQuantity = reservedQuantityOf(current);
+      if (reservedQuantity === null) return { kind: "invalid_position_state" };
 
       const calculation = calculateSellCostBasis({
         currentQuantity: current.quantity,
@@ -245,6 +255,7 @@ export function createPositionPersistenceService(
       const expected: PositionUpdateExpectation = {
         quantity: current.quantity,
         costBasisPaise: current.costBasisPaise,
+        reservedQuantity,
         minimumQuantity: input.quantity,
       };
       if (calculation.positionMustBeDeleted) {
@@ -255,9 +266,67 @@ export function createPositionPersistenceService(
       const next = {
         quantity: calculation.remainingQuantity,
         costBasisPaise: calculation.remainingCostBasisPaise,
+        reservedQuantity,
       };
       const updated = await dependencies.compareAndSet(identity, expected, next, session);
-      return updated ? { kind: "updated", position: next } : { kind: "concurrent_update" };
+      return updated
+        ? { kind: "updated", position: { quantity: next.quantity, costBasisPaise: next.costBasisPaise } }
+        : { kind: "concurrent_update" };
+    } catch (error) {
+      if (error instanceof PositionPersistenceError) throw error;
+      throw new PositionPersistenceError("persistence_failure");
+    }
+  }
+
+  async function reserveShares(
+    input: { userId: unknown; exchange: unknown; symbol: unknown; quantity: unknown },
+    session: ClientSession,
+  ): Promise<PositionMutationResult> {
+    requireSession(session);
+    const identity = normalizedIdentity(input);
+    if (!identity) return { kind: "invalid_identity" };
+    if (!isPositiveSafeInteger(input.quantity)) return { kind: "invalid_quantity_or_price" };
+    try {
+      const current = await dependencies.findOne(identity, session);
+      if (!current) return { kind: "position_not_found" };
+      const reservedQuantity = reservedQuantityOf(current);
+      if (reservedQuantity === null) return { kind: "invalid_position_state" };
+      if (input.quantity > current.quantity - reservedQuantity) return { kind: "insufficient_quantity" };
+      const next = { quantity: current.quantity, costBasisPaise: current.costBasisPaise, reservedQuantity: reservedQuantity + input.quantity };
+      const updated = await dependencies.compareAndSet(
+        identity,
+        { quantity: current.quantity, costBasisPaise: current.costBasisPaise, reservedQuantity },
+        next,
+        session,
+      );
+      return updated ? { kind: "updated", position: { quantity: current.quantity, costBasisPaise: current.costBasisPaise } } : { kind: "concurrent_update" };
+    } catch (error) {
+      if (error instanceof PositionPersistenceError) throw error;
+      throw new PositionPersistenceError("persistence_failure");
+    }
+  }
+
+  async function releaseReservedShares(
+    input: { userId: unknown; exchange: unknown; symbol: unknown; quantity: unknown },
+    session: ClientSession,
+  ): Promise<PositionMutationResult> {
+    requireSession(session);
+    const identity = normalizedIdentity(input);
+    if (!identity) return { kind: "invalid_identity" };
+    if (!isPositiveSafeInteger(input.quantity)) return { kind: "invalid_quantity_or_price" };
+    try {
+      const current = await dependencies.findOne(identity, session);
+      if (!current) return { kind: "position_not_found" };
+      const reservedQuantity = reservedQuantityOf(current);
+      if (reservedQuantity === null || reservedQuantity < input.quantity) return { kind: "invalid_position_state" };
+      const next = { quantity: current.quantity, costBasisPaise: current.costBasisPaise, reservedQuantity: reservedQuantity - input.quantity };
+      const updated = await dependencies.compareAndSet(
+        identity,
+        { quantity: current.quantity, costBasisPaise: current.costBasisPaise, reservedQuantity },
+        next,
+        session,
+      );
+      return updated ? { kind: "updated", position: { quantity: current.quantity, costBasisPaise: current.costBasisPaise } } : { kind: "concurrent_update" };
     } catch (error) {
       if (error instanceof PositionPersistenceError) throw error;
       throw new PositionPersistenceError("persistence_failure");
@@ -270,6 +339,8 @@ export function createPositionPersistenceService(
     findForUser,
     addPositionForPurchase,
     removePositionForSale,
+    reserveShares,
+    releaseReservedShares,
   });
 }
 
@@ -291,6 +362,11 @@ export const positionPersistence = createPositionPersistenceService({
         ...identity,
         quantity: quantityFilter,
         costBasisPaise: expected.costBasisPaise,
+        ...(expected.reservedQuantity === undefined ? {} : {
+          $or: expected.reservedQuantity === 0
+            ? [{ reservedQuantity: 0 }, { reservedQuantity: { $exists: false } }]
+            : [{ reservedQuantity: expected.reservedQuantity }],
+        }),
       },
       { $set: next },
       { session, runValidators: true },
@@ -302,6 +378,11 @@ export const positionPersistence = createPositionPersistenceService({
       ...identity,
       quantity: { $eq: expected.quantity, $gte: expected.minimumQuantity },
       costBasisPaise: expected.costBasisPaise,
+      ...(expected.reservedQuantity === undefined ? {} : {
+        $or: expected.reservedQuantity === 0
+          ? [{ reservedQuantity: 0 }, { reservedQuantity: { $exists: false } }]
+          : [{ reservedQuantity: expected.reservedQuantity }],
+      }),
     }, { session }).exec();
     return result.deletedCount === 1;
   },

@@ -117,3 +117,36 @@ test("database failures become sanitized typed errors and never report a success
     },
   );
 });
+
+test("cash reservation atomically transfers available balance and releases only held amounts", async () => {
+  let availableCashPaise = 5_000;
+  let reservedCashPaise = 0;
+  const service = createPortfolioPersistenceService({
+    ensureIndexes: async () => undefined,
+    findByUser: async (userId) => new Portfolio({
+      userId,
+      currency: "INR",
+      availableCashPaise,
+      reservedCashPaise,
+    }) as PortfolioDocument,
+    updateAvailableCash: async () => false,
+    transferCash: async (_userId, fromField, toField, amountPaise, session) => {
+      assert.equal(session, SESSION);
+      const balances = { availableCashPaise, reservedCashPaise };
+      if (balances[fromField] < amountPaise || balances[toField] + amountPaise > Number.MAX_SAFE_INTEGER) return false;
+      if (fromField === "availableCashPaise") availableCashPaise -= amountPaise;
+      else reservedCashPaise -= amountPaise;
+      if (toField === "availableCashPaise") availableCashPaise += amountPaise;
+      else reservedCashPaise += amountPaise;
+      return true;
+    },
+  });
+  await service.prepare();
+  assert.deepEqual(await service.reserveAvailableCash(USER_A, 3_000, SESSION), { kind: "updated" });
+  assert.deepEqual({ availableCashPaise, reservedCashPaise }, { availableCashPaise: 2_000, reservedCashPaise: 3_000 });
+  assert.deepEqual(await service.reserveAvailableCash(USER_A, 2_001, SESSION), { kind: "insufficient_or_missing_portfolio" });
+  assert.deepEqual(await service.releaseReservedCash(USER_A, 2_000, SESSION), { kind: "updated" });
+  assert.deepEqual({ availableCashPaise, reservedCashPaise }, { availableCashPaise: 4_000, reservedCashPaise: 1_000 });
+  assert.deepEqual(await service.releaseReservedCash(USER_A, 1_001, SESSION), { kind: "insufficient_or_missing_portfolio" });
+  assert.deepEqual({ availableCashPaise, reservedCashPaise }, { availableCashPaise: 4_000, reservedCashPaise: 1_000 });
+});

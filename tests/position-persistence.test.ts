@@ -16,6 +16,7 @@ type Row = {
   exchange: "NSE" | "BSE";
   symbol: string;
   quantity: number;
+  reservedQuantity: number;
   costBasisPaise: number;
 };
 
@@ -51,7 +52,7 @@ function createFixture(options: {
           keyPattern: { userId: 1, exchange: 1, symbol: 1 },
         });
       }
-      rows.set(key, { ...identity, ...state });
+      rows.set(key, { ...identity, ...state, reservedQuantity: 0 });
     },
     compareAndSet: async (identity, expected, next, session) => {
       sessions.push(session);
@@ -61,6 +62,7 @@ function createFixture(options: {
         !row ||
         row.quantity !== expected.quantity ||
         row.costBasisPaise !== expected.costBasisPaise ||
+        (expected.reservedQuantity !== undefined && (row.reservedQuantity ?? 0) !== expected.reservedQuantity) ||
         (expected.minimumQuantity !== undefined && row.quantity < expected.minimumQuantity)
       ) return false;
       rows.set(identityKey(identity), { ...row, ...next });
@@ -74,6 +76,7 @@ function createFixture(options: {
         !row ||
         row.quantity !== expected.quantity ||
         row.costBasisPaise !== expected.costBasisPaise ||
+        (expected.reservedQuantity !== undefined && (row.reservedQuantity ?? 0) !== expected.reservedQuantity) ||
         expected.minimumQuantity === undefined ||
         row.quantity < expected.minimumQuantity
       ) return false;
@@ -204,7 +207,7 @@ test("conditional update conflicts never overwrite a concurrent position state",
   const fixture = createFixture({ forceCompareAndSetFailure: true });
   await fixture.service.prepare();
   fixture.rows.set(`${USER_A}|NSE|RELIANCE`, {
-    userId: USER_A, exchange: "NSE", symbol: "RELIANCE", quantity: 2, costBasisPaise: 500,
+    userId: USER_A, exchange: "NSE", symbol: "RELIANCE", quantity: 2, reservedQuantity: 0, costBasisPaise: 500,
   });
 
   assert.deepEqual(await fixture.service.addPositionForPurchase({
@@ -217,13 +220,43 @@ test("sale compare-and-set conflict does not decrement a concurrently changed po
   const fixture = createFixture({ forceCompareAndSetFailure: true });
   await fixture.service.prepare();
   fixture.rows.set(`${USER_A}|NSE|RELIANCE`, {
-    userId: USER_A, exchange: "NSE", symbol: "RELIANCE", quantity: 3, costBasisPaise: 900,
+    userId: USER_A, exchange: "NSE", symbol: "RELIANCE", quantity: 3, reservedQuantity: 0, costBasisPaise: 900,
   });
 
   assert.deepEqual(await fixture.service.removePositionForSale({
     userId: USER_A, exchange: "NSE", symbol: "RELIANCE", quantity: 1,
   }, SESSION), { kind: "concurrent_update" });
   assert.equal(fixture.rows.get(`${USER_A}|NSE|RELIANCE`)?.quantity, 3);
+});
+
+test("reserved shares are conditional, unavailable to market sells, and released exactly once", async () => {
+  const fixture = createFixture();
+  await fixture.service.prepare();
+  await fixture.service.addPositionForPurchase({
+    userId: USER_A, exchange: "NSE", symbol: "RELIANCE", quantity: 5, executionPricePaise: 100,
+  }, SESSION);
+
+  assert.deepEqual(await fixture.service.reserveShares({
+    userId: USER_A, exchange: "NSE", symbol: "RELIANCE", quantity: 3,
+  }, SESSION), { kind: "updated", position: { quantity: 5, costBasisPaise: 500 } });
+  assert.equal(fixture.rows.get(`${USER_A}|NSE|RELIANCE`)?.reservedQuantity, 3);
+  assert.deepEqual(await fixture.service.reserveShares({
+    userId: USER_A, exchange: "NSE", symbol: "RELIANCE", quantity: 3,
+  }, SESSION), { kind: "insufficient_quantity" });
+  assert.deepEqual(await fixture.service.removePositionForSale({
+    userId: USER_A, exchange: "NSE", symbol: "RELIANCE", quantity: 3,
+  }, SESSION), { kind: "insufficient_quantity" });
+  assert.equal((await fixture.service.removePositionForSale({
+    userId: USER_A, exchange: "NSE", symbol: "RELIANCE", quantity: 2,
+  }, SESSION)).kind, "updated");
+  assert.equal(fixture.rows.get(`${USER_A}|NSE|RELIANCE`)?.reservedQuantity, 3);
+  assert.deepEqual(await fixture.service.releaseReservedShares({
+    userId: USER_A, exchange: "NSE", symbol: "RELIANCE", quantity: 3,
+  }, SESSION), { kind: "updated", position: { quantity: 3, costBasisPaise: 300 } });
+  assert.equal(fixture.rows.get(`${USER_A}|NSE|RELIANCE`)?.reservedQuantity, 0);
+  assert.deepEqual(await fixture.service.releaseReservedShares({
+    userId: USER_A, exchange: "NSE", symbol: "RELIANCE", quantity: 1,
+  }, SESSION), { kind: "invalid_position_state" });
 });
 
 test("unique position-index race is returned as a non-success conflict", async () => {

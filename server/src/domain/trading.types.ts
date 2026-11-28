@@ -6,7 +6,7 @@ export type Exchange = (typeof EXCHANGES)[number];
 export const ORDER_SIDES = ["BUY", "SELL"] as const;
 export type OrderSide = (typeof ORDER_SIDES)[number];
 
-export const ORDER_TYPES = ["MARKET", "LIMIT"] as const;
+export const ORDER_TYPES = ["MARKET", "LIMIT", "STOP_LOSS"] as const;
 export type OrderType = (typeof ORDER_TYPES)[number];
 
 export type ValidatedMarketOrderRequest = Readonly<{
@@ -36,6 +36,17 @@ export interface Order {
   quantity: number;
   filledQuantity: number;
   limitPricePaise?: number;
+  stopPricePaise?: number;
+  bracketId?: Types.ObjectId;
+  bracketRole?: "ENTRY" | "TAKE_PROFIT" | "STOP_LOSS";
+  bracketTakeProfitOrderId?: Types.ObjectId;
+  bracketStopLossOrderId?: Types.ObjectId;
+  bracketParentOrderId?: Types.ObjectId;
+  bracketOcoPeerOrderId?: Types.ObjectId;
+  bracketActive?: false;
+  expiresAt?: Date;
+  cancelledAt?: Date;
+  expiredAt?: Date;
   status: OrderStatus;
   idempotencyRecordId?: Types.ObjectId;
   rejectionCode?: string;
@@ -68,6 +79,7 @@ export interface Position {
   exchange: Exchange;
   symbol: string;
   quantity: number;
+  reservedQuantity?: number;
   costBasisPaise: number;
   createdAt: Date;
   updatedAt: Date;

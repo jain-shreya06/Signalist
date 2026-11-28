@@ -1,5 +1,6 @@
+import { randomUUID } from "node:crypto";
 import type { ClientSession } from "mongoose";
-import { createMarketOrderRequestFingerprint, isValidIdempotencyKey } from "../domain/order-idempotency.js";
+import { createOrderRequestFingerprint, isValidIdempotencyKey } from "../domain/order-idempotency.js";
 import type {
   IdempotencyFinalState,
   NewOrderIdempotencyRecord,
@@ -15,6 +16,7 @@ export type IdempotencyClaim = Readonly<{
   userId: string;
   idempotencyKey: string;
   requestFingerprint: string;
+  attemptToken: string;
 }>;
 
 export type ExistingClaimSource = "existing_record" | "duplicate_key_race";
@@ -66,15 +68,41 @@ type IdempotencyRepository = {
     session?: ClientSession,
   ) => Promise<OrderIdempotencyRecord | null>;
   finalize: (
-    claim: Pick<IdempotencyClaim, "recordId" | "userId" | "requestFingerprint">,
+    claim: Pick<IdempotencyClaim, "recordId" | "userId" | "requestFingerprint" | "attemptToken">,
     finalState: IdempotencyFinalState,
     session?: ClientSession,
+  ) => Promise<boolean>;
+  reclaim: (
+    record: Pick<OrderIdempotencyRecord, "recordId" | "userId" | "idempotencyKey" | "requestFingerprint" | "attemptToken">,
+    attemptToken: string,
+    leaseExpiresAt: Date,
+    now: Date,
+  ) => Promise<boolean>;
+  renew: (
+    claim: Pick<IdempotencyClaim, "recordId" | "userId" | "requestFingerprint" | "attemptToken">,
+    leaseExpiresAt: Date,
+    now: Date,
+  ) => Promise<boolean>;
+  makeRetryable: (
+    claim: Pick<IdempotencyClaim, "recordId" | "userId" | "requestFingerprint" | "attemptToken">,
+    now: Date,
+  ) => Promise<boolean>;
+  markUncertain: (
+    claim: Pick<IdempotencyClaim, "recordId" | "userId" | "requestFingerprint" | "attemptToken">,
+    now: Date,
   ) => Promise<boolean>;
 };
 
 type IdempotencyServiceDependencies = {
   repository: IdempotencyRepository;
+  now?: () => Date;
+  leaseMilliseconds?: number;
+  heartbeatMilliseconds?: number;
 };
+
+const DEFAULT_CLAIM_LEASE_MS = 60_000;
+const DEFAULT_HEARTBEAT_MS = 15_000;
+const ATTEMPT_TOKEN_PATTERN = /^[a-f0-9]{32}$/;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -98,7 +126,7 @@ function hasValidUserId(userId: unknown): userId is string {
 
 function hasValidRequest(request: unknown): boolean {
   try {
-    createMarketOrderRequestFingerprint("validation-user", request);
+    createOrderRequestFingerprint("validation-user", request);
     return true;
   } catch {
     return false;
@@ -119,7 +147,7 @@ function existingResult(
     return { kind: "idempotency_conflict", source };
   }
 
-  if (record.status === "in_progress") return { kind: "in_progress", source };
+  if (record.status === "in_progress" || record.status === "uncertain") return { kind: "in_progress", source };
   if (record.status === "completed" && isSafeReference(record.resultReference)) {
     return { kind: "completed_result_replay", source, resultReference: record.resultReference };
   }
@@ -137,7 +165,8 @@ function isValidClaim(claim: IdempotencyClaim): boolean {
     claim.recordId.length > 0 &&
     hasValidUserId(claim.userId) &&
     isValidIdempotencyKey(claim.idempotencyKey) &&
-    /^[a-f0-9]{64}$/.test(claim.requestFingerprint)
+    /^[a-f0-9]{64}$/.test(claim.requestFingerprint) &&
+    ATTEMPT_TOKEN_PATTERN.test(claim.attemptToken)
   );
 }
 
@@ -158,6 +187,13 @@ function inspectionDate(value: Date | null): Date | null {
 export function createOrderIdempotencyService(
   dependencies: IdempotencyServiceDependencies,
 ) {
+  const now = dependencies.now ?? (() => new Date());
+  const leaseMilliseconds = dependencies.leaseMilliseconds ?? DEFAULT_CLAIM_LEASE_MS;
+  const heartbeatMilliseconds = dependencies.heartbeatMilliseconds ?? DEFAULT_HEARTBEAT_MS;
+  if (!Number.isSafeInteger(leaseMilliseconds) || leaseMilliseconds <= 0 ||
+    !Number.isSafeInteger(heartbeatMilliseconds) || heartbeatMilliseconds <= 0 || heartbeatMilliseconds >= leaseMilliseconds) {
+    throw new TypeError("Idempotency claim lease intervals must be positive and ordered.");
+  }
   let indexInitialization: Promise<void> | null = null;
 
   function ensureIndexesOnce(): Promise<void> {
@@ -175,9 +211,48 @@ export function createOrderIdempotencyService(
     source: ExistingClaimSource,
   ): Promise<IdempotencyClaimResult> {
     const existing = await dependencies.repository.findByIdentity(userId, idempotencyKey);
-    return existing
-      ? existingResult(existing, userId, idempotencyKey, requestFingerprint, source)
-      : { kind: source === "duplicate_key_race" ? "duplicate_key_race" : "persistence_failure" };
+    if (!existing) return { kind: source === "duplicate_key_race" ? "duplicate_key_race" : "persistence_failure" };
+    const result = existingResult(existing, userId, idempotencyKey, requestFingerprint, source);
+    if (result.kind !== "in_progress" || existing.status !== "in_progress") return result;
+
+    const instant = now();
+    const lease = existing.leaseExpiresAt;
+    if (!existing.attemptToken || !(lease instanceof Date) || !Number.isSafeInteger(lease.getTime()) ||
+      !Number.isSafeInteger(instant.getTime()) || lease.getTime() > instant.getTime()) return result;
+
+    const attemptToken = randomUUID().replaceAll("-", "");
+    const leaseExpiresAt = new Date(instant.getTime() + leaseMilliseconds);
+    if (!Number.isSafeInteger(leaseExpiresAt.getTime())) return { kind: "persistence_failure" };
+    const reclaimed = await dependencies.repository.reclaim(existing, attemptToken, leaseExpiresAt, instant);
+    if (!reclaimed) {
+      const current = await dependencies.repository.findByIdentity(userId, idempotencyKey);
+      return current
+        ? existingResult(current, userId, idempotencyKey, requestFingerprint, source)
+        : { kind: source === "duplicate_key_race" ? "duplicate_key_race" : "persistence_failure" };
+    }
+    return {
+      kind: "claimed",
+      claim: {
+        recordId: existing.recordId,
+        userId,
+        idempotencyKey,
+        requestFingerprint,
+        attemptToken,
+      },
+    };
+  }
+
+  async function renewClaim(claim: IdempotencyClaim): Promise<boolean> {
+    if (!isValidClaim(claim)) return false;
+    try {
+      const instant = now();
+      const leaseExpiresAt = new Date(instant.getTime() + leaseMilliseconds);
+      return Number.isSafeInteger(instant.getTime()) && Number.isSafeInteger(leaseExpiresAt.getTime())
+        ? await dependencies.repository.renew(claim, leaseExpiresAt, instant)
+        : false;
+    } catch {
+      return false;
+    }
   }
 
   return {
@@ -224,31 +299,40 @@ export function createOrderIdempotencyService(
       if (!hasValidUserId(userId)) return { kind: "invalid_authenticated_user" };
       if (!hasValidRequest(request)) return { kind: "invalid_market_order_request" };
 
-      const requestFingerprint = createMarketOrderRequestFingerprint(userId, request);
+      const requestFingerprint = createOrderRequestFingerprint(userId, request);
       try {
         await ensureIndexesOnce();
         const existing = await dependencies.repository.findByIdentity(userId, idempotencyKey);
         if (existing) {
-          return existingResult(existing, userId, idempotencyKey, requestFingerprint, "existing_record");
+          return await findExisting(userId, idempotencyKey, requestFingerprint, "existing_record");
         }
 
         try {
+          const instant = now();
+          const attemptToken = randomUUID().replaceAll("-", "");
+          const leaseExpiresAt = new Date(instant.getTime() + leaseMilliseconds);
+          if (!Number.isSafeInteger(instant.getTime()) || !Number.isSafeInteger(leaseExpiresAt.getTime())) {
+            return { kind: "persistence_failure" };
+          }
           const created = await dependencies.repository.create({
             userId,
             idempotencyKey,
             requestFingerprint,
+            attemptToken,
+            leaseExpiresAt,
           });
           if (
             created.userId !== userId ||
             created.idempotencyKey !== idempotencyKey ||
             created.requestFingerprint !== requestFingerprint ||
             created.status !== "in_progress" ||
+            created.attemptToken !== attemptToken ||
             created.recordId.length === 0
           ) return { kind: "persistence_failure" };
 
           return {
             kind: "claimed",
-            claim: { recordId: created.recordId, userId, idempotencyKey, requestFingerprint },
+            claim: { recordId: created.recordId, userId, idempotencyKey, requestFingerprint, attemptToken },
           };
         } catch (error) {
           if (!isIdempotencyDuplicateKeyError(error)) return { kind: "persistence_failure" };
@@ -291,6 +375,46 @@ export function createOrderIdempotencyService(
           { status: "rejected", rejectionCode },
           session,
         );
+        return updated ? { kind: "finalized" } : { kind: "state_conflict" };
+      } catch {
+        return { kind: "persistence_failure" };
+      }
+    },
+
+    async renewClaim(claim: IdempotencyClaim): Promise<boolean> {
+      return renewClaim(claim);
+    },
+
+    startHeartbeat(claim: IdempotencyClaim): () => void {
+      if (!isValidClaim(claim)) return () => undefined;
+      let renewing = false;
+      const timer = setInterval(() => {
+        if (renewing) return;
+        renewing = true;
+        void renewClaim(claim).finally(() => { renewing = false; });
+      }, heartbeatMilliseconds);
+      timer.unref?.();
+      return () => clearInterval(timer);
+    },
+
+    async makeRetryable(claim: IdempotencyClaim): Promise<IdempotencyFinalizationResult> {
+      if (!isValidClaim(claim)) return { kind: "invalid_claim" };
+      try {
+        const instant = now();
+        if (!Number.isSafeInteger(instant.getTime())) return { kind: "persistence_failure" };
+        const updated = await dependencies.repository.makeRetryable(claim, instant);
+        return updated ? { kind: "finalized" } : { kind: "state_conflict" };
+      } catch {
+        return { kind: "persistence_failure" };
+      }
+    },
+
+    async markUncertain(claim: IdempotencyClaim): Promise<IdempotencyFinalizationResult> {
+      if (!isValidClaim(claim)) return { kind: "invalid_claim" };
+      try {
+        const instant = now();
+        if (!Number.isSafeInteger(instant.getTime())) return { kind: "persistence_failure" };
+        const updated = await dependencies.repository.markUncertain(claim, instant);
         return updated ? { kind: "finalized" } : { kind: "state_conflict" };
       } catch {
         return { kind: "persistence_failure" };

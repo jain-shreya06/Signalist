@@ -245,9 +245,10 @@ async function seedPosition(userId: string, symbol: string, quantity: number, co
 
 test("Task 11F trading transactions and concurrency persist correctly in MongoDB", async (context) => {
   const runId = randomUUID();
+  const userPrefix = `task-11f-${runId}-`;
   const userIds = new Set<string>();
   const user = (label: string) => {
-    const userId = `task-11f-${runId}-${label}`;
+    const userId = `${userPrefix}${label}`;
     userIds.add(userId);
     return userId;
   };
@@ -255,6 +256,7 @@ test("Task 11F trading transactions and concurrency persist correctly in MongoDB
   const ownsTestConnection = mongoose.connection.readyState === 0;
   const previousTransactionsEnabled = process.env.MONGODB_TRANSACTIONS_ENABLED;
   let database: Awaited<ReturnType<typeof connectToTestDatabase>> | undefined;
+  let cleanupAuthorized = false;
   let testFailure: unknown;
   let hasTestFailure = false;
 
@@ -264,6 +266,16 @@ test("Task 11F trading transactions and concurrency persist correctly in MongoDB
     process.env.MONGODB_TRANSACTIONS_ENABLED = "true";
     database = await connectToTestDatabase();
     await prepareTestDatabase();
+    const ownerFilter = { userId: { $regex: `^${userPrefix}` } };
+    const preexistingOwners = await Promise.all([
+      Portfolio.exists(ownerFilter),
+      Order.exists(ownerFilter),
+      Trade.exists(ownerFilter),
+      Position.exists(ownerFilter),
+      OrderIdempotencyRecordModel.exists(ownerFilter),
+    ]);
+    assert.deepEqual(preexistingOwners, [null, null, null, null, null], "The unique run namespace must be unused before creating test data.");
+    cleanupAuthorized = true;
 
     await context.test("commits BUY and SELL state through one MongoDB session", async () => {
       const userId = user("round-trip");
@@ -720,7 +732,7 @@ test("Task 11F trading transactions and concurrency persist correctly in MongoDB
     throw error;
   } finally {
     const cleanupErrors: unknown[] = [];
-    if (database && userIds.size > 0) {
+    if (database && cleanupAuthorized && userIds.size > 0) {
       const owners = [...userIds];
       try {
         await Promise.all([

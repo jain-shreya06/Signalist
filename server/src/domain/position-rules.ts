@@ -11,6 +11,7 @@ export type SellAvailabilityPosition = Readonly<{
   exchange?: unknown;
   symbol?: unknown;
   quantity?: unknown;
+  reservedQuantity?: unknown;
 }>;
 
 export type SellAvailabilityInput = Readonly<{
@@ -34,6 +35,7 @@ export type SellAvailabilityError =
   | "invalid_position_symbol"
   | "position_symbol_mismatch"
   | "invalid_position_quantity"
+  | "invalid_reserved_quantity"
   | "insufficient_position_quantity";
 
 export type SellAvailabilityResult =
@@ -106,7 +108,12 @@ export function validateSellAvailability(
   if (!isPositiveSafeInteger(position.quantity)) {
     return { success: false, error: "invalid_position_quantity" };
   }
-  if (input.sellQuantity > position.quantity) {
+  const reservedQuantity = position.reservedQuantity === undefined ? 0 : position.reservedQuantity;
+  if (
+    typeof reservedQuantity !== "number" || !Number.isSafeInteger(reservedQuantity) ||
+    reservedQuantity < 0 || reservedQuantity > position.quantity
+  ) return { success: false, error: "invalid_reserved_quantity" };
+  if (input.sellQuantity > position.quantity - reservedQuantity) {
     return { success: false, error: "insufficient_position_quantity" };
   }
 

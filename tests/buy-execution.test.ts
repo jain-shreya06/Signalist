@@ -60,20 +60,22 @@ type TestPosition = {
 
 type IdempotencyRecord = {
   claim: IdempotencyClaim;
-  status: "in_progress" | "completed" | "rejected";
+  status: "in_progress" | "completed" | "rejected" | "uncertain";
+  leaseExpiresAt: Date | null;
   resultReference?: string;
   rejectionCode?: string;
 };
 
 type FixtureOptions = {
   cashPaise?: number;
+  expiredCashReservationPaise?: number;
   existingPosition?: { quantity: number; costBasisPaise: number };
   eligibilityReason?: MarketOrderEligibilityReason;
   forgedEligibility?: boolean;
   transactionNow?: Date;
   failAt?: "order_create" | "cash_debit" | "position_update" | "trade_create" | "idempotency_finalize";
   transactionError?: MongoTransactionError;
-  unknownCommit?: boolean;
+  unknownCommit?: boolean | "rollback";
   invalidPortfolio?: boolean;
   forceDebitRejection?: boolean;
   sessionAtRevalidation?: "closed" | "unknown" | "unavailable";
@@ -115,6 +117,7 @@ function calendar(): ExchangeSessionCalendar {
 function createFixture(options: FixtureOptions = {}) {
   const state: {
     availableCashPaise: number;
+    reservedCashPaise: number;
     position: TestPosition | null;
     orders: TestOrder[];
     trades: Array<Record<string, unknown>>;
@@ -122,6 +125,7 @@ function createFixture(options: FixtureOptions = {}) {
     initialized: boolean;
   } = {
     availableCashPaise: options.cashPaise ?? STARTING_CASH_PAISE,
+    reservedCashPaise: options.expiredCashReservationPaise ?? 0,
     position: options.existingPosition
       ? {
           userId: USER_ID,
@@ -144,10 +148,14 @@ function createFixture(options: FixtureOptions = {}) {
     calendar: 0,
     initialize: 0,
     transaction: 0,
+    expiryProcessing: 0,
   };
   const timeline: string[] = [];
   let activeEligibilityService: ReturnType<typeof createMarketOrderEligibilityService> | undefined;
   let latestClaim: IdempotencyClaim | undefined;
+  let nextAttemptToken = 1;
+  let transactionError = options.transactionError ?? null;
+  let failAt = options.failAt;
 
   function recordForClaim(claim: IdempotencyClaim): IdempotencyRecord | undefined {
     return [...records.values()].find((record) => record.claim.recordId === claim.recordId);
@@ -236,7 +244,18 @@ function createFixture(options: FixtureOptions = {}) {
         if (existing.claim.requestFingerprint !== fingerprint) {
           return { kind: "idempotency_conflict", source: "existing_record" };
         }
-        if (existing.status === "in_progress") return { kind: "in_progress", source: "existing_record" };
+        if (existing.status === "uncertain") return { kind: "in_progress", source: "existing_record" };
+        if (existing.status === "in_progress") {
+          if (existing.leaseExpiresAt && existing.leaseExpiresAt.getTime() <= NOW.getTime()) {
+            const attemptToken = (nextAttemptToken++).toString(16).padStart(32, "0");
+            const claim = { ...existing.claim, attemptToken };
+            existing.claim = claim;
+            existing.leaseExpiresAt = new Date(NOW.getTime() + 60_000);
+            latestClaim = claim;
+            return { kind: "claimed", claim };
+          }
+          return { kind: "in_progress", source: "existing_record" };
+        }
         if (existing.status === "completed") {
           return {
             kind: "completed_result_replay",
@@ -256,9 +275,10 @@ function createFixture(options: FixtureOptions = {}) {
         userId,
         idempotencyKey: key,
         requestFingerprint: fingerprint,
+        attemptToken: (nextAttemptToken++).toString(16).padStart(32, "0"),
       };
       latestClaim = claim;
-      records.set(identity, { claim, status: "in_progress" });
+      records.set(identity, { claim, status: "in_progress", leaseExpiresAt: new Date(NOW.getTime() + 60_000) });
       return { kind: "claimed", claim };
     },
     evaluateEligibility,
@@ -270,23 +290,43 @@ function createFixture(options: FixtureOptions = {}) {
     },
     async finalizeRejectedClaim(claim, rejectionCode): Promise<IdempotencyFinalizationResult> {
       const record = recordForClaim(claim);
-      if (!record || record.status !== "in_progress") return { kind: "state_conflict" };
+      if (!record || record.status !== "in_progress" || record.claim.attemptToken !== claim.attemptToken) return { kind: "state_conflict" };
       record.status = "rejected";
       record.rejectionCode = rejectionCode;
+      return { kind: "finalized" };
+    },
+    startClaimHeartbeat: () => () => undefined,
+    async makeClaimRetryable(claim): Promise<IdempotencyFinalizationResult> {
+      const record = recordForClaim(claim);
+      if (!record || record.status !== "in_progress" || record.claim.attemptToken !== claim.attemptToken) {
+        return { kind: "state_conflict" };
+      }
+      record.leaseExpiresAt = new Date(NOW);
+      return { kind: "finalized" };
+    },
+    async markClaimUncertain(claim): Promise<IdempotencyFinalizationResult> {
+      const record = recordForClaim(claim);
+      if (!record || record.status !== "in_progress" || record.claim.attemptToken !== claim.attemptToken) {
+        return { kind: "state_conflict" };
+      }
+      record.status = "uncertain";
+      record.leaseExpiresAt = null;
       return { kind: "finalized" };
     },
     async withTransaction<T>(work: (session: ClientSession) => Promise<T>): Promise<T> {
       calls.transaction += 1;
       timeline.push("transaction");
-      if (options.transactionError) throw options.transactionError;
+      if (transactionError) throw transactionError;
       const snapshot = {
         cash: state.availableCashPaise,
+        reservedCash: state.reservedCashPaise,
         position: state.position ? { ...state.position } : null,
         orders: state.orders.map((order) => ({ ...order, execution: order.execution ? { ...order.execution } : undefined })),
         trades: state.trades.map((trade) => ({ ...trade })),
         records: new Map([...records.entries()].map(([key, record]) => [key, {
           claim: record.claim,
           status: record.status,
+          leaseExpiresAt: record.leaseExpiresAt ? new Date(record.leaseExpiresAt) : null,
           resultReference: record.resultReference,
           rejectionCode: record.rejectionCode,
         }])),
@@ -297,13 +337,15 @@ function createFixture(options: FixtureOptions = {}) {
         if (options.unknownCommit) throw new MongoTransactionError("transaction_commit_unknown");
         return result;
       } catch (error) {
-        if (error instanceof MongoTransactionError && error.code === "transaction_commit_unknown") throw error;
+        if (error instanceof MongoTransactionError && error.code === "transaction_commit_unknown" && options.unknownCommit === true) throw error;
         state.availableCashPaise = snapshot.cash;
+        state.reservedCashPaise = snapshot.reservedCash;
         state.position = snapshot.position;
         state.orders = snapshot.orders;
         state.trades = snapshot.trades;
         records.clear();
         for (const [key, record] of snapshot.records) records.set(key, record);
+        if (error instanceof MongoTransactionError && error.code === "transaction_commit_unknown") throw error;
         if (error instanceof MongoTransactionError) throw error;
         throw new MongoTransactionError("transaction_aborted");
       } finally {
@@ -317,8 +359,16 @@ function createFixture(options: FixtureOptions = {}) {
         userId,
         currency: "INR",
         availableCashPaise: state.availableCashPaise,
-        reservedCashPaise: 0,
+        reservedCashPaise: state.reservedCashPaise,
       } as PortfolioDocument;
+    },
+    async expirePendingOrdersInTransaction(userId, session) {
+      checkSession(session);
+      if (userId !== USER_ID) throw new Error("Expiry must be scoped to the authenticated user.");
+      calls.expiryProcessing += 1;
+      const released = state.reservedCashPaise;
+      state.availableCashPaise += released;
+      state.reservedCashPaise = 0;
     },
     lifecycle: {
       async prepare() {},
@@ -339,7 +389,7 @@ function createFixture(options: FixtureOptions = {}) {
           status: "PENDING",
           filledQuantity: 0,
         });
-        if (options.failAt === "order_create") throw new Error("injected order write failure");
+        if (failAt === "order_create") throw new Error("injected order write failure");
         return { kind: "created", orderId, status: "PENDING" };
       },
       async rejectClaimedOrderInTransaction(input, session): Promise<OrderLifecycleResult> {
@@ -406,10 +456,10 @@ function createFixture(options: FixtureOptions = {}) {
           grossValuePaise: execution.executionPricePaise * order.quantity,
           ...execution,
         });
-        if (options.failAt === "trade_create") throw new Error("injected Trade write failure");
+        if (failAt === "trade_create") throw new Error("injected Trade write failure");
         const record = recordForClaim(latestClaim!);
         if (!record || record.status !== "in_progress") return { kind: "claim_not_available" };
-        if (options.failAt === "idempotency_finalize") return { kind: "idempotency_finalize_failed" };
+        if (failAt === "idempotency_finalize") return { kind: "idempotency_finalize_failed" };
         record.status = "completed";
         record.resultReference = order.orderId;
         return {
@@ -430,14 +480,14 @@ function createFixture(options: FixtureOptions = {}) {
             userId: "another-user",
             currency: "INR",
             availableCashPaise: state.availableCashPaise,
-            reservedCashPaise: 0,
+            reservedCashPaise: state.reservedCashPaise,
           } as PortfolioDocument;
         }
         return {
           userId,
           currency: "INR",
           availableCashPaise: state.availableCashPaise,
-          reservedCashPaise: 0,
+          reservedCashPaise: state.reservedCashPaise,
         } as PortfolioDocument;
       },
       async debitAvailableCash(_userId, amountPaise, session) {
@@ -447,7 +497,7 @@ function createFixture(options: FixtureOptions = {}) {
           return { kind: "insufficient_or_missing_portfolio" as const };
         }
         state.availableCashPaise -= amountPaise;
-        if (options.failAt === "cash_debit") throw new Error("injected cash debit failure");
+        if (failAt === "cash_debit") throw new Error("injected cash debit failure");
         return { kind: "updated" as const };
       },
     },
@@ -475,7 +525,7 @@ function createFixture(options: FixtureOptions = {}) {
           costBasisPaise: calculation.newCostBasisPaise,
         };
         state.position = position;
-        if (options.failAt === "position_update") throw new Error("injected position write failure");
+        if (failAt === "position_update") throw new Error("injected position write failure");
         return {
           kind: current ? "updated" : "created",
           position: { quantity: position.quantity, costBasisPaise: position.costBasisPaise },
@@ -490,7 +540,16 @@ function createFixture(options: FixtureOptions = {}) {
       dependencies.lifecycle.fillPendingOrderInTransaction(input, session),
   });
 
-  return { service, state, records, calls, timeline, operationSessions, get latestClaim() { return latestClaim; } };
+  return {
+    service,
+    state,
+    records,
+    calls,
+    timeline,
+    operationSessions,
+    get latestClaim() { return latestClaim; },
+    setFailAt(value: FixtureOptions["failAt"] | undefined) { failAt = value; },
+  };
 }
 
 async function execute(
@@ -685,18 +744,31 @@ test("same-key conflicts and different keys have the existing scoped idempotency
   assert.equal(fixture.state.position?.quantity, 10);
 });
 
-test("in-progress claims block re-execution after an aborted transaction", async () => {
+test("known aborted BUY transaction releases its claim for one safe retry", async () => {
   const fixture = createFixture({ failAt: "position_update" });
   const failed = await execute(fixture);
-  assert.equal(failed.kind, "persistence_failure");
+  assert.equal(failed.kind, "transaction_aborted");
   assert.equal(fixture.state.availableCashPaise, STARTING_CASH_PAISE);
   assert.equal(fixture.state.position, null);
   assert.equal(fixture.state.orders.length, 0);
   assert.equal(fixture.state.trades.length, 0);
   assert.equal([...fixture.records.values()][0]?.status, "in_progress");
+  fixture.setFailAt(undefined);
   const retry = await execute(fixture);
-  assert.deepEqual(retry, { kind: "in_progress" });
-  assert.equal(fixture.calls.eligibility, 1);
+  assert.equal(retry.kind, "filled");
+  assert.equal(fixture.state.orders.length, 1);
+});
+
+test("expired reserved cash is released in the BUY transaction before the cash check", async () => {
+  const fixture = createFixture({ cashPaise: 0, expiredCashReservationPaise: PRICE_PAISE * 5 });
+  const result = await execute(fixture);
+
+  assert.equal(result.kind, "filled");
+  assert.equal(fixture.calls.expiryProcessing, 1);
+  assert.equal(fixture.state.availableCashPaise, 0);
+  assert.equal(fixture.state.reservedCashPaise, 0);
+  assert.equal(fixture.state.orders.length, 1);
+  assert.equal(fixture.state.trades.length, 1);
 });
 
 test("all failed financial write stages roll back the transaction snapshot", async () => {
@@ -723,6 +795,18 @@ test("unknown commit outcome is never reported as a definite successful BUY", as
   assert.equal(replay.kind, "replayed");
   assert.equal(fixture.state.orders.length, 1);
   assert.equal(fixture.state.trades.length, 1);
+});
+
+test("unknown rollback outcome remains fail-closed and does not repeat BUY financial writes", async () => {
+  const fixture = createFixture({ unknownCommit: "rollback" });
+  const first = await execute(fixture);
+  assert.deepEqual(first, { kind: "transaction_commit_unknown" });
+  assert.equal([...fixture.records.values()][0]?.status, "uncertain");
+  const retry = await execute(fixture);
+  assert.deepEqual(retry, { kind: "in_progress" });
+  assert.equal(fixture.calls.transaction, 1);
+  assert.equal(fixture.state.orders.length, 0);
+  assert.equal(fixture.state.trades.length, 0);
 });
 
 test("BUY rejects invalid request, SELL input, invalid key, and transaction unavailability", async () => {

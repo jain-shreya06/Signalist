@@ -6,6 +6,7 @@ import { getReturnPath, getSignInErrorMessage, getSignUpErrorMessage, validateSi
 import { PortfolioSummary } from "@/portfolio/portfolio-summary";
 import { MarketDataPanel } from "@/market-data/market-data-panel";
 import { useAuth } from "./session-context";
+import { NotificationNavigationLink } from "@/notifications/notifications-page";
 
 function AuthShell({ title, subtitle, children, footer }: { title: string; subtitle: string; children: React.ReactNode; footer: React.ReactNode }) {
   return (
@@ -127,7 +128,7 @@ export function ApplicationLayout() {
   }
 
   return <main className="workspace-page">
-    <header className="workspace-header"><Link to="/app" className="brand-mark"><span className="brand-icon">S</span><span>Signalist</span></Link><nav className="workspace-actions" aria-label="Account navigation"><Link to="/app/account">Account</Link><button className="button button-secondary" onClick={() => void handleSignOut()} disabled={isSigningOut}>{isSigningOut ? "Signing out..." : "Sign out"}</button></nav></header>
+    <header className="workspace-header"><Link to="/app" className="brand-mark"><span className="brand-icon">S</span><span>Signalist</span></Link><nav className="workspace-actions" aria-label="Account navigation"><Link to="/app/orders">Orders</Link><Link to="/app/history">History</Link><Link to="/app/price-alerts">Price Alerts</Link><NotificationNavigationLink /><Link to="/app/watchlists">Watchlists</Link><Link to="/app/account">Account</Link><button className="button button-secondary" onClick={() => void handleSignOut()} disabled={isSigningOut}>{isSigningOut ? "Signing out..." : "Sign out"}</button></nav></header>
     {error && <p className="form-message form-error" role="alert">{error}</p>}
     <Outlet />
   </main>;
@@ -138,6 +139,7 @@ export function ApplicationHome() {
   if (state.status !== "authenticated") return null;
   return <>
     <section className="welcome-panel"><p className="eyebrow">Signed in</p><h1>Welcome, {state.user.name}.</h1><p>Your account is connected. Your market workspace is ready for the next phase.</p><p><Link to="/app/account">View your account</Link></p></section>
+    <p className="watchlists-home-link"><Link to="/app/watchlists">Manage your watchlists</Link></p>
     <PortfolioSummary sessionId={state.session.id} />
     <MarketDataPanel />
   </>;

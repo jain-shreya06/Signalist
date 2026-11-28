@@ -29,6 +29,8 @@ import {
 import { withMongoTransaction } from "./mongo-transaction.service.js";
 import { isActiveTransactionSession } from "./persistence-session.js";
 import type { IdempotencyClaim } from "./order-idempotency.service.js";
+import { createOrderNotificationEvent, type NotificationEvent } from "../domain/notifications.js";
+import { notificationPersistence } from "./notification-persistence.service.js";
 
 const OBJECT_ID_PATTERN = /^[a-f0-9]{24}$/i;
 const REJECTION_CODE_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
@@ -72,7 +74,7 @@ type LifecycleIdempotencyRepository = Readonly<{
   ) => Promise<OrderIdempotencyRecord | null>;
   findByRecordId: (recordId: string, session?: ClientSession) => Promise<OrderIdempotencyRecord | null>;
   finalize: (
-    record: Pick<OrderIdempotencyRecord, "recordId" | "userId" | "requestFingerprint">,
+    record: Pick<OrderIdempotencyRecord, "recordId" | "userId" | "requestFingerprint" | "attemptToken">,
     finalState: IdempotencyFinalState,
     session?: ClientSession,
     finalizedAt?: Date,
@@ -83,6 +85,8 @@ type OrderLifecycleDependencies = Readonly<{
   ensureOrderIndexes: () => Promise<void>;
   ensureTradeIndexes: () => Promise<void>;
   ensureIdempotencyIndexes: () => Promise<void>;
+  ensureNotificationIndexes?: () => Promise<void>;
+  persistNotification?: (event: NotificationEvent, session: ClientSession) => Promise<unknown>;
   withTransaction: <T>(work: (session: ClientSession) => Promise<T>) => Promise<T>;
   idempotency: LifecycleIdempotencyRepository;
   createOrder: (fields: NewOrderFields, session: ClientSession) => Promise<OrderDocument>;
@@ -197,6 +201,7 @@ async function ensureIndexes(dependencies: OrderLifecycleDependencies): Promise<
     dependencies.ensureOrderIndexes(),
     dependencies.ensureTradeIndexes(),
     dependencies.ensureIdempotencyIndexes(),
+    dependencies.ensureNotificationIndexes?.(),
   ]);
 }
 
@@ -249,7 +254,8 @@ export function createOrderLifecycleService(dependencies: OrderLifecycleDependen
       !record ||
       record.status !== "in_progress" ||
       record.recordId.toLowerCase() !== claim.recordId.toLowerCase() ||
-      record.requestFingerprint !== claim.requestFingerprint
+      record.requestFingerprint !== claim.requestFingerprint ||
+      record.attemptToken !== claim.attemptToken
     ) return { kind: "claim_not_available" };
 
     const existingOrder = await dependencies.findOrderForIdempotency(
@@ -398,12 +404,25 @@ export function createOrderLifecycleService(dependencies: OrderLifecycleDependen
         recordId: idempotencyRecord.recordId,
         userId: idempotencyRecord.userId,
         requestFingerprint: idempotencyRecord.requestFingerprint,
+        attemptToken: idempotencyRecord.attemptToken,
       },
       { status: "completed", resultReference: input.orderId },
       session,
       executedAt,
     );
     if (!finalized) return { kind: "idempotency_finalize_failed" };
+    await dependencies.persistNotification?.(createOrderNotificationEvent({
+      userId: order.userId,
+      orderId: order._id.toString(),
+      exchange: order.exchange,
+      symbol: order.symbol,
+      side: order.side,
+      orderType: order.orderType,
+      quantity: trade.quantity,
+      eventType: "ORDER_FILLED",
+      occurredAt: executedAt,
+      sourceId: trade._id.toString(),
+    }), session);
     return {
       kind: "filled",
       orderId: input.orderId,
@@ -465,12 +484,24 @@ export function createOrderLifecycleService(dependencies: OrderLifecycleDependen
         recordId: idempotencyRecord.recordId,
         userId: idempotencyRecord.userId,
         requestFingerprint: idempotencyRecord.requestFingerprint,
+        attemptToken: idempotencyRecord.attemptToken,
       },
       { status: "rejected", rejectionCode: input.rejectionCode },
       session,
       rejectedAt,
     );
     if (!finalized) return { kind: "idempotency_finalize_failed" };
+    await dependencies.persistNotification?.(createOrderNotificationEvent({
+      userId: order.userId,
+      orderId: order._id.toString(),
+      exchange: order.exchange,
+      symbol: order.symbol,
+      side: order.side,
+      orderType: order.orderType,
+      quantity: order.quantity,
+      eventType: "ORDER_REJECTED",
+      occurredAt: rejectedAt,
+    }), session);
     return {
       kind: "rejected",
       orderId: input.orderId,
@@ -533,6 +564,8 @@ export const orderLifecycle = createOrderLifecycleService({
   ensureOrderIndexes,
   ensureTradeIndexes,
   ensureIdempotencyIndexes: ensureOrderIdempotencyIndexes,
+  ensureNotificationIndexes: notificationPersistence.prepare,
+  persistNotification: notificationPersistence.createEventInTransaction,
   withTransaction: withMongoTransaction,
   idempotency: orderIdempotencyRepository,
   createOrder: async (fields, session) => {

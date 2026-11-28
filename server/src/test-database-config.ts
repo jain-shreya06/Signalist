@@ -2,9 +2,13 @@ import { isIP } from "node:net";
 import { MongoClient } from "mongodb";
 
 export const TEST_DATABASE_NAME = "signalist_test";
+export const ATLAS_TEST_OPT_IN = "SIGNALIST_ATLAS_TESTS";
 
-const URI_ERROR_MESSAGE = `MONGODB_TEST_URI must target the local ${TEST_DATABASE_NAME} MongoDB database.`;
+export type TestMongoTarget = "local" | "atlas";
+
+const URI_ERROR_MESSAGE = `MONGODB_TEST_URI must target exactly ${TEST_DATABASE_NAME} using an approved local URI or explicitly opted-in Atlas URI.`;
 const ALLOWED_QUERY_OPTIONS = new Set(["replicaset", "retrywrites", "w", "appname"]);
+const ATLAS_HOSTNAME = /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+mongodb\.net$/;
 
 function isLoopbackHostname(hostname: string): boolean {
   if (hostname === "localhost") return true;
@@ -27,8 +31,27 @@ function validateQueryOptions(searchParams: URLSearchParams): void {
   }
 }
 
-/** Validates the target without connecting; only one local host and the exact test database are allowed. */
-export function validateTestMongoUri(value: string | undefined): string {
+function isDevelopmentTestTarget(uri: URL, developmentUri: string | undefined): boolean {
+  if (typeof developmentUri !== "string" || developmentUri.trim().length === 0) return false;
+  try {
+    const development = new URL(developmentUri.trim());
+    const developmentPath = decodeURIComponent(development.pathname.slice(1));
+    const developmentTargetsTestDatabase = developmentPath === TEST_DATABASE_NAME
+      || [...development.searchParams].some(([key, value]) =>
+        (key.toLowerCase() === "dbname" || key.toLowerCase() === "database") && value === TEST_DATABASE_NAME,
+      );
+    return development.protocol === uri.protocol
+      && development.host.toLowerCase() === uri.host.toLowerCase()
+      && developmentTargetsTestDatabase;
+  } catch {
+    return false;
+  }
+}
+
+function parseAndValidateTestMongoUri(
+  value: string | undefined,
+  atlasOptIn: boolean,
+): Readonly<{ uri: string; target: TestMongoTarget }> {
   if (typeof value !== "string" || value.trim().length === 0) throw new Error(URI_ERROR_MESSAGE);
 
   const uri = value.trim();
@@ -36,19 +59,45 @@ export function validateTestMongoUri(value: string | undefined): string {
     if (uri.includes("#")) throw new Error();
     new MongoClient(uri);
     const parsed = new URL(uri);
-    if (parsed.protocol !== "mongodb:" || parsed.pathname !== `/${TEST_DATABASE_NAME}`) throw new Error();
+    if (isDevelopmentTestTarget(parsed, process.env.MONGODB_URI)) throw new Error();
+    if (parsed.pathname !== `/${TEST_DATABASE_NAME}`) throw new Error();
 
     const authority = uri.slice(uri.indexOf("://") + 3).split(/[/?#]/, 1)[0]!;
     const hosts = authority.slice(authority.lastIndexOf("@") + 1);
-    if (!hosts || hosts.includes(",")) throw new Error();
+    if (!hosts) throw new Error();
 
     const hostname = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-    if (!isLoopbackHostname(hostname)) throw new Error();
+    let target: TestMongoTarget;
+    if (parsed.protocol === "mongodb:") {
+      if (hosts.includes(",") || !isLoopbackHostname(hostname)) throw new Error();
+      target = "local";
+    } else if (parsed.protocol === "mongodb+srv:") {
+      if (
+        !atlasOptIn
+        || parsed.port
+        || hosts.includes(",")
+        || isIP(hostname)
+        || !ATLAS_HOSTNAME.test(hostname)
+      ) throw new Error();
+      target = "atlas";
+    } else {
+      throw new Error();
+    }
 
     validateQueryOptions(parsed.searchParams);
+    return { uri, target };
   } catch {
     throw new Error(URI_ERROR_MESSAGE);
   }
+}
 
-  return uri;
+/** Validates without connecting and never includes URI contents in errors. */
+export function validateTestMongoUri(
+  value: string | undefined,
+): string {
+  return parseAndValidateTestMongoUri(value, process.env[ATLAS_TEST_OPT_IN] === "true").uri;
+}
+
+export function getTestMongoTarget(value: string | undefined): TestMongoTarget {
+  return parseAndValidateTestMongoUri(value, process.env[ATLAS_TEST_OPT_IN] === "true").target;
 }

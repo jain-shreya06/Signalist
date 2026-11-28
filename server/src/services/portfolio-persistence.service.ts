@@ -41,6 +41,13 @@ type PortfolioPersistenceDependencies = Readonly<{
     deltaPaise: number,
     session: ClientSession,
   ) => Promise<boolean>;
+  transferCash?: (
+    userId: string,
+    fromField: "availableCashPaise" | "reservedCashPaise",
+    toField: "availableCashPaise" | "reservedCashPaise",
+    amountPaise: number,
+    session: ClientSession,
+  ) => Promise<boolean>;
 }>;
 
 function isValidUserId(userId: unknown): userId is string {
@@ -130,7 +137,60 @@ export function createPortfolioPersistenceService(
     }
   }
 
-  return Object.freeze({ prepare, findForUser, debitAvailableCash, creditAvailableCash });
+  async function reserveAvailableCash(
+    userId: string,
+    amountPaise: number,
+    session: ClientSession,
+  ): Promise<PortfolioCashMutationResult> {
+    requireSession(session);
+    if (!isValidUserId(userId)) return { kind: "invalid_user_id" };
+    if (!isPositiveSafeInteger(amountPaise)) return { kind: "invalid_amount" };
+    if (!dependencies.transferCash) throw new PortfolioPersistenceError("persistence_failure");
+    try {
+      const updated = await dependencies.transferCash(
+        userId,
+        "availableCashPaise",
+        "reservedCashPaise",
+        amountPaise,
+        session,
+      );
+      return updated ? { kind: "updated" } : { kind: "insufficient_or_missing_portfolio" };
+    } catch {
+      throw new PortfolioPersistenceError("persistence_failure");
+    }
+  }
+
+  async function releaseReservedCash(
+    userId: string,
+    amountPaise: number,
+    session: ClientSession,
+  ): Promise<PortfolioCashMutationResult> {
+    requireSession(session);
+    if (!isValidUserId(userId)) return { kind: "invalid_user_id" };
+    if (!isPositiveSafeInteger(amountPaise)) return { kind: "invalid_amount" };
+    if (!dependencies.transferCash) throw new PortfolioPersistenceError("persistence_failure");
+    try {
+      const updated = await dependencies.transferCash(
+        userId,
+        "reservedCashPaise",
+        "availableCashPaise",
+        amountPaise,
+        session,
+      );
+      return updated ? { kind: "updated" } : { kind: "insufficient_or_missing_portfolio" };
+    } catch {
+      throw new PortfolioPersistenceError("persistence_failure");
+    }
+  }
+
+  return Object.freeze({
+    prepare,
+    findForUser,
+    debitAvailableCash,
+    creditAvailableCash,
+    reserveAvailableCash,
+    releaseReservedCash,
+  });
 }
 
 export const portfolioPersistence = createPortfolioPersistenceService({
@@ -159,5 +219,37 @@ export const portfolioPersistence = createPortfolioPersistenceService({
       { session, runValidators: true },
     ).exec();
     return update.modifiedCount === 1;
+  },
+  transferCash: async (userId, fromField, toField, amountPaise, session) => {
+    const validBalance = (field: "availableCashPaise" | "reservedCashPaise") => ({
+      $cond: [
+        { $isNumber: `$${field}` },
+        {
+          $and: [
+            { $eq: [{ $mod: [`$${field}`, 1] }, 0] },
+            { $gte: [`$${field}`, 0] },
+            { $lte: [`$${field}`, MAX_SAFE_INTEGER] },
+          ],
+        },
+        false,
+      ],
+    });
+    const result = await Portfolio.updateOne(
+      {
+        userId,
+        $expr: {
+          $and: [
+            validBalance("availableCashPaise"),
+            validBalance("reservedCashPaise"),
+            { $lte: [{ $add: ["$availableCashPaise", "$reservedCashPaise"] }, MAX_SAFE_INTEGER] },
+            { $gte: [`$${fromField}`, amountPaise] },
+            { $lte: [`$${toField}`, MAX_SAFE_INTEGER - amountPaise] },
+          ],
+        },
+      },
+      { $inc: { [fromField]: -amountPaise, [toField]: amountPaise } },
+      { session, runValidators: true },
+    ).exec();
+    return result.modifiedCount === 1;
   },
 });

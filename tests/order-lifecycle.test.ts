@@ -8,6 +8,7 @@ import { INDIAN_EXCHANGE_TIME_ZONE, type ExchangeSessionCalendar } from "../serv
 import type { OrderDocument } from "../server/src/models/order.model.ts";
 import type { OrderIdempotencyRecord } from "../server/src/models/order-idempotency.model.ts";
 import type { TradeDocument } from "../server/src/models/trade.model.ts";
+import type { NotificationEvent } from "../server/src/domain/notifications.ts";
 import { MongoTransactionError } from "../server/src/services/mongo-transaction.service.ts";
 import {
   createMarketOrderEligibilityService,
@@ -90,6 +91,7 @@ function createFixture(options: {
   failTradeCreation?: boolean;
   failOrderCreation?: boolean;
   failIdempotencyFinalization?: boolean;
+  failNotificationPersistence?: boolean;
   transactionError?: MongoTransactionError;
   now?: Date;
 } = {}) {
@@ -100,6 +102,7 @@ function createFixture(options: {
   };
   const orders = new Map<string, OrderDocument>();
   let trades: TradeDocument[] = [];
+  let notificationEvents: NotificationEvent[] = [];
   const indexCalls: string[] = [];
   const sessions: ClientSession[] = [];
 
@@ -107,12 +110,14 @@ function createFixture(options: {
     ensureOrderIndexes: async () => { indexCalls.push("orders"); },
     ensureTradeIndexes: async () => { indexCalls.push("trades"); },
     ensureIdempotencyIndexes: async () => { indexCalls.push("idempotency"); },
+    ensureNotificationIndexes: async () => { indexCalls.push("notifications"); },
     async withTransaction<T>(work: (session: ClientSession) => Promise<T>): Promise<T> {
       if (options.transactionError) throw options.transactionError;
       const orderSnapshot = new Map(
         [...orders.entries()].map(([id, order]) => [id, { ...order }] as const),
       );
       const tradeSnapshot = [...trades];
+      const notificationSnapshot = [...notificationEvents];
       const recordSnapshot = { ...idempotencyRecord };
       try {
         return await work(SESSION);
@@ -120,6 +125,7 @@ function createFixture(options: {
         orders.clear();
         for (const [id, order] of orderSnapshot) orders.set(id, order as OrderDocument);
         trades = tradeSnapshot;
+        notificationEvents = notificationSnapshot;
         idempotencyRecord = recordSnapshot;
         throw new MongoTransactionError("transaction_aborted");
       }
@@ -218,6 +224,11 @@ function createFixture(options: {
       trades.push(trade);
       return trade;
     },
+    async persistNotification(event: NotificationEvent, session: ClientSession) {
+      sessions.push(session);
+      notificationEvents.push(event);
+      if (options.failNotificationPersistence) throw new Error("notification persistence failed");
+    },
     now: () => options.now ?? FIXED_NOW,
   };
 
@@ -228,6 +239,7 @@ function createFixture(options: {
     claim,
     orders,
     trades: () => trades,
+    notificationEvents: () => notificationEvents,
     idempotencyRecord: () => idempotencyRecord,
     indexCalls,
     sessions,
@@ -321,7 +333,7 @@ test("lifecycle creates an owned pending MARKET order from its matching idempote
     claim: fixture.claim,
   }), { kind: "claim_not_available" });
   assert.equal(fixture.orders.size, 1);
-  assert.deepEqual(fixture.indexCalls.sort(), ["idempotency", "orders", "trades"]);
+  assert.deepEqual(fixture.indexCalls.sort(), ["idempotency", "notifications", "orders", "trades"]);
 });
 
 test("lifecycle refuses a claim with altered canonical request fingerprint", async () => {
@@ -373,6 +385,9 @@ test("valid full fill persists one Trade with matching identity and quote proven
   assert.equal(trade.dataMode, "realtime");
   assert.equal(fixture.idempotencyRecord().status, "completed");
   assert.equal(fixture.idempotencyRecord().resultReference, orderId);
+  assert.equal(fixture.notificationEvents().length, 1);
+  assert.equal(fixture.notificationEvents()[0]?.eventType, "ORDER_FILLED");
+  assert.equal(fixture.notificationEvents()[0]?.sourceEventId, `trade:${trade._id.toString()}:order_filled`);
   assert.ok(fixture.sessions.every((session) => session === SESSION));
 });
 
@@ -423,6 +438,8 @@ test("rejected order has zero fill, stable rejection code, and no Trade", async 
   assert.equal(fixture.trades().length, 0);
   assert.equal(fixture.idempotencyRecord().status, "rejected");
   assert.equal(fixture.idempotencyRecord().rejectionCode, "market_closed");
+  assert.equal(fixture.notificationEvents().length, 1);
+  assert.equal(fixture.notificationEvents()[0]?.eventType, "ORDER_REJECTED");
 });
 
 test("invalid rejection codes, mismatched request, and wrong owner cannot change order state", async () => {
@@ -516,6 +533,20 @@ test("trade or idempotency finalization failures roll back every lifecycle write
   assert.equal(finalizeFailure.orders.get(finalizeOrderId)?.status, "PENDING");
   assert.equal(finalizeFailure.trades().length, 0);
   assert.equal(finalizeFailure.idempotencyRecord().status, "in_progress");
+});
+
+test("notification persistence shares the fill transaction and cannot outlive an aborted source event", async () => {
+  const fixture = createFixture({ failNotificationPersistence: true });
+  const orderId = await createPending(fixture);
+  assert.deepEqual(await fillInTransaction(fixture, {
+    userId: USER_ID,
+    orderId,
+    eligibility: await makeEligibility(),
+  }), { kind: "transaction_aborted" });
+  assert.equal(fixture.orders.get(orderId)?.status, "PENDING");
+  assert.equal(fixture.trades().length, 0);
+  assert.equal(fixture.idempotencyRecord().status, "in_progress");
+  assert.equal(fixture.notificationEvents().length, 0);
 });
 
 test("transaction failures and unknown commit outcomes remain fail-closed", async () => {

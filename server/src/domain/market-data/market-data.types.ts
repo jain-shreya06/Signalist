@@ -70,6 +70,18 @@ export type UnavailableQuote = QuoteMetadata &
 
 export type NormalizedQuote = AvailableQuote | UnavailableQuote;
 
+export type MarketDataPriceEvent = Readonly<{
+  instrument: InstrumentIdentity;
+  currency: MarketDataCurrency;
+  pricePaise: number;
+  providerAt: Date;
+  receivedAt: Date;
+  providerId: string;
+  providerInstrumentId?: string;
+  dataMode: DataMode;
+  eventId: string;
+}>;
+
 export type HistoricalCandle = Readonly<{
   exchange: MarketDataExchange;
   symbol: string;

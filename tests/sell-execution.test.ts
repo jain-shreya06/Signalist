@@ -37,6 +37,7 @@ type TestPosition = {
   exchange: "NSE" | "BSE";
   symbol: string;
   quantity: number;
+  reservedQuantity?: number;
   costBasisPaise: number;
 };
 
@@ -65,6 +66,7 @@ type FixtureOptions = {
   noPortfolio?: boolean;
   invalidPortfolio?: boolean;
   position?: Omit<TestPosition, "userId" | "symbol"> & { userId?: string; symbol?: string };
+  expiredReservedShares?: number;
   eligibilityReason?: MarketOrderEligibilityReason;
   quoteMode?: "realtime" | "delayed";
   transactionNow?: Date;
@@ -142,13 +144,14 @@ function createFixture(options: FixtureOptions = {}) {
       exchange: options.position.exchange,
       symbol: options.position.symbol ?? "RELIANCE",
       quantity: options.position.quantity,
+      ...(options.position.reservedQuantity === undefined ? {} : { reservedQuantity: options.position.reservedQuantity }),
       costBasisPaise: options.position.costBasisPaise,
     };
     state.positions.set(positionKey(position), position);
   }
 
   const records = new Map<string, IdempotencyRecord>();
-  const calls = { claim: 0, eligibility: 0, sessionRevalidation: 0, calendar: 0, transaction: 0 };
+  const calls = { claim: 0, eligibility: 0, sessionRevalidation: 0, calendar: 0, transaction: 0, expiryProcessing: 0 };
   const operationSessions: ClientSession[] = [];
   const timeline: string[] = [];
   let activeEligibilityService: ReturnType<typeof createMarketOrderEligibilityService> | undefined;
@@ -488,6 +491,17 @@ function createFixture(options: FixtureOptions = {}) {
         release();
       }
     },
+    async expirePendingOrdersInTransaction(userId: string, session: ClientSession) {
+      checkSession(session);
+      if (userId !== USER_ID) throw new Error("Expiry must be scoped to the authenticated user.");
+      calls.expiryProcessing += 1;
+      const expired = options.expiredReservedShares ?? 0;
+      if (expired > 0) {
+        const position = state.positions.get(`${USER_ID}|NSE|RELIANCE`);
+        if (!position || (position.reservedQuantity ?? 0) < expired) throw new Error("Expired share reservation is invalid.");
+        position.reservedQuantity = (position.reservedQuantity ?? 0) - expired;
+      }
+    },
     fillPendingOrderInTransaction: (input, session) =>
       lifecycle.fillPendingOrderInTransaction(input, session),
     lifecycle,
@@ -581,6 +595,20 @@ test("SELL handles exact full exit and removes the position", async () => {
   assert.equal(fixture.state.orders[0]?.filledQuantity, 10);
 });
 
+test("expired reserved shares are released in the SELL transaction before the availability check", async () => {
+  const fixture = createFixture({
+    position: { exchange: "NSE", quantity: 5, reservedQuantity: 5, costBasisPaise: 50_000 },
+    expiredReservedShares: 5,
+  });
+  const result = await execute(fixture, request("NSE", 5));
+
+  assert.equal(result.kind, "filled", JSON.stringify(result));
+  assert.equal(fixture.calls.expiryProcessing, 1);
+  assert.equal(findPosition(fixture), null);
+  assert.equal(fixture.state.trades.length, 1);
+  assert.ok(fixture.operationSessions.every((session) => session === SESSION));
+});
+
 test("SELL uses the existing exact proportional cost-basis calculation on partial exits", async () => {
   const fixture = createFixture({
     position: { exchange: "NSE", quantity: 3, costBasisPaise: 10 },
@@ -592,6 +620,7 @@ test("SELL uses the existing exact proportional cost-basis calculation on partia
     exchange: "NSE",
     symbol: "RELIANCE",
     quantity: 2,
+    reservedQuantity: 0,
     costBasisPaise: 7,
   });
 });

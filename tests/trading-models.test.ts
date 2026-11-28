@@ -483,6 +483,10 @@ test("trading models declare timestamps and the required indexes", () => {
     JSON.stringify(keys) === JSON.stringify({ userId: 1, status: 1, createdAt: -1 }) &&
     options.name === "idx_orders_user_status_createdAt",
   ));
+  assert.ok(orderIndexes.some(([keys, options]) =>
+    JSON.stringify(keys) === JSON.stringify({ userId: 1, exchange: 1, symbol: 1, createdAt: -1, _id: -1 }) &&
+    options.name === "idx_orders_history_user_instrument_createdAt_id",
+  ));
 
   const positionIndex = PositionSchema.indexes().find(([, options]) =>
     options.name === "uniq_positions_user_exchange_symbol",
@@ -501,6 +505,14 @@ test("trading models declare timestamps and the required indexes", () => {
   assert.ok(tradeIndexes.some(([keys, options]) =>
     JSON.stringify(keys) === JSON.stringify({ userId: 1, executedAt: -1 }) &&
     options.name === "idx_trades_user_executedAt",
+  ));
+  assert.ok(tradeIndexes.some(([keys, options]) =>
+    JSON.stringify(keys) === JSON.stringify({ userId: 1, executedAt: -1, _id: -1 }) &&
+    options.name === "idx_trades_history_user_executedAt_id",
+  ));
+  assert.ok(tradeIndexes.some(([keys, options]) =>
+    JSON.stringify(keys) === JSON.stringify({ userId: 1, exchange: 1, symbol: 1, executedAt: -1, _id: -1 }) &&
+    options.name === "idx_trades_history_user_instrument_executedAt_id",
   ));
 });
 

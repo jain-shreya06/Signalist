@@ -6,8 +6,35 @@ import {
   disconnectFromDatabase,
   MissingMongoUriError,
 } from "./database.js";
+import { createFinnhubWebSocketAdapter } from "./providers/finnhub/finnhub-websocket.adapter.js";
+import { InMemoryMarketDataEventPublisher, createMarketDataStreamingService } from "./services/market-data-streaming.service.js";
+import type { QuoteCache } from "./services/market-data-quote-cache.js";
 
 dotenv.config({ path: fileURLToPath(new URL("../../.env", import.meta.url)) });
+
+const marketDataEventPublisher = new InMemoryMarketDataEventPublisher((error) => {
+  const errorName = error instanceof Error ? error.name : "UnknownError";
+  console.error(`Market-data event consumer failed (${errorName}).`);
+});
+const marketDataStreamingService = createMarketDataStreamingService(
+  createFinnhubWebSocketAdapter({
+    enabled: process.env.MARKET_DATA_STREAMING_ENABLED === "true",
+    token: process.env.FINNHUB_API_TOKEN,
+    mappings: [],
+    entitlements: [],
+  }),
+  app.locals.marketDataCache as QuoteCache,
+  marketDataEventPublisher,
+  {
+    onStatus(status) {
+      if (status.state === "disabled" || status.state === "error") {
+        console.info(`Market-data streaming ${status.state}: ${status.reason ?? "unavailable"}.`);
+      }
+    },
+  },
+);
+app.locals.marketDataEventPublisher = marketDataEventPublisher;
+app.locals.marketDataStreamingService = marketDataStreamingService;
 
 function readPort(value: string | undefined): number {
   if (value === undefined || value === "") return 4000;
@@ -27,6 +54,7 @@ let retryTimer: NodeJS.Timeout | undefined;
 
 const server = app.listen(port, host, () => {
   console.log(`Signalist API listening on http://${host}:${port}`);
+  void marketDataStreamingService.start();
   void connectToDatabase().catch(handleDatabaseConnectionFailure);
 });
 
@@ -50,18 +78,23 @@ function shutdown(signal: NodeJS.Signals): void {
   if (retryTimer) clearTimeout(retryTimer);
 
   console.log(`Received ${signal}; shutting down Signalist API.`);
-  server.close((serverError) => {
-    if (serverError) {
-      console.error("HTTP server failed to close cleanly.");
-      process.exitCode = 1;
-    }
-
-    void disconnectFromDatabase()
-      .then(() => console.log("Signalist API shutdown complete."))
-      .catch((error: unknown) => {
-        const errorName = error instanceof Error ? error.name : "UnknownError";
-        console.error(`MongoDB disconnect failed (${errorName}).`);
+  void marketDataStreamingService.close().catch(() => {
+    console.error("Market-data streaming failed to close cleanly.");
+    process.exitCode = 1;
+  }).finally(() => {
+    server.close((serverError) => {
+      if (serverError) {
+        console.error("HTTP server failed to close cleanly.");
         process.exitCode = 1;
+      }
+
+      void disconnectFromDatabase()
+        .then(() => console.log("Signalist API shutdown complete."))
+        .catch((error: unknown) => {
+          const errorName = error instanceof Error ? error.name : "UnknownError";
+          console.error(`MongoDB disconnect failed (${errorName}).`);
+          process.exitCode = 1;
+        });
       });
   });
 }
