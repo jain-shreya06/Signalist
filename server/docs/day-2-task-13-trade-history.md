@@ -40,7 +40,7 @@ All endpoints are authenticated with Better Auth; the owner is taken only from t
 | `GET` | `/api/history/trades` | Paginated persisted execution history. |
 | `GET` | `/api/history/trades/:tradeId` | Retrieve one owner-scoped execution. |
 
-List filters are `exchange` (`NSE`/`BSE`), `symbol`, `side` (`BUY`/`SELL`), and inclusive UTC calendar-date `from`/`to`. Order history additionally accepts `orderType` (`MARKET`, `LIMIT`, `STOP_LOSS`) and the stored order `status` values (`PENDING`, `PARTIALLY_FILLED`, `FILLED`, `CANCELLED`, `REJECTED`, `EXPIRED`). Trade history rejects order-only filters. Dates must be valid `YYYY-MM-DD` dates with `from <= to`.
+List filters are `exchange` (`NSE`/`BSE`), `symbol`, `side` (`BUY`/`SELL`), and inclusive UTC calendar-date `from`/`to`. Order history additionally accepts `orderType` (`MARKET`, `LIMIT`, `STOP_LOSS`) and the stored order `status` values (`PENDING`, `PARTIALLY_FILLED`, `FILLED`, `CANCELLED`, `REJECTED`, `EXPIRED`, `RECONCILIATION_REQUIRED`). A reconciliation-required order is held for server-side review and retains its reservation; it is not executable or equivalent to a known rejection. Trade history rejects order-only filters. Dates must be valid `YYYY-MM-DD` dates with `from <= to`.
 
 `page` defaults to 1; `pageSize` defaults to 20 and is capped at 100. Invalid values, unsupported filters, and offsets greater than 1,000,000 are rejected. MongoDB applies filters, counts and pagination; order results sort by `createdAt` descending then `_id` descending, and trades by `executedAt` descending then `_id` descending.
 
@@ -54,7 +54,7 @@ BUY/SELL orchestration, the conditional order transition, Trade insertion, cash/
 
 The protected `/app/history` page provides separate **Order history** and **Executed trades** tabs. It supports exchange, symbol, side, and date filters for both; order type and status filters are limited to orders. Both views provide pagination, refresh/retry, loading, empty, and error states. Order rows show request identity, applicable limit/trigger price, quantity/fill/remaining values, lifecycle timestamps, and bracket relationships. Market orders show price as not applicable. Trade rows show only persisted execution IDs, order IDs, identity, side, quantity, actual price, gross value, and execution timestamp. INR amounts are formatted from integer paise. Fees, taxes, and P&L are not displayed.
 
-The existing `/app/orders` and `/app/watchlists` interfaces are preserved. Order-history retrieval continues to use the established expiry processor; expiry remains request-driven and is not implemented as a background worker.
+The existing `/app/orders` and `/app/watchlists` interfaces are preserved. The orders page now includes market-order submission using existing BUY/SELL endpoints and idempotency keys; it requires a fresh real-time quote in the UI and still relies on authoritative server-side quote/session/transaction validation. The portfolio page now lists user-scoped holdings, whole-share and reserved-share quantities, and aggregate persisted cost basis. Per-position market value and total portfolio value remain explicitly unavailable until trusted quotes can be established; the client does not calculate unrealized P&L. Expiry has both the existing request-driven path and the conditional Task 10 persistent worker path.
 
 ## Tests and verification
 
@@ -71,3 +71,5 @@ Verification performed for this continuation:
 - `git diff --check`: passed; Git reported only LF-to-CRLF working-copy warnings.
 
 The integration guard is not a MongoDB transaction test. No production database or live market provider is used. Replica-set transaction behavior and deployed index creation remain unverified; this documentation does not claim production readiness.
+
+The verification results above are historical. No tests, builds, typechecks, lint, or runtime verification were run for the current remediation; project-wide testing remains deferred.

@@ -18,11 +18,13 @@ const ERROR_MESSAGES: Record<MongoTransactionErrorCode, string> = {
 
 export class MongoTransactionError extends Error {
   readonly code: MongoTransactionErrorCode;
+  readonly operationFailure?: unknown;
 
-  constructor(code: MongoTransactionErrorCode) {
+  constructor(code: MongoTransactionErrorCode, operationFailure?: unknown) {
     super(ERROR_MESSAGES[code]);
     this.name = "MongoTransactionError";
     this.code = code;
+    if (operationFailure !== undefined) this.operationFailure = operationFailure;
   }
 }
 
@@ -33,7 +35,39 @@ export type MongoTransactionTopology = Readonly<{
   writablePrimary: boolean;
 }>;
 
-type TransactionDependencies = {
+type AfterCommitHandler = () => void;
+const afterCommitHandlers = new WeakMap<ClientSession, Map<string, AfterCommitHandler>>();
+
+export function registerAfterMongoCommit(session: ClientSession, key: string, handler: AfterCommitHandler): void {
+  if (!session.inTransaction() || !key || typeof handler !== "function") {
+    throw new Error("An after-commit handler requires an active MongoDB transaction.");
+  }
+  let handlers = afterCommitHandlers.get(session);
+  if (!handlers) {
+    handlers = new Map();
+    afterCommitHandlers.set(session, handlers);
+  }
+  handlers.set(key, handler);
+}
+
+function clearAfterMongoCommitHandlers(session: ClientSession): void {
+  afterCommitHandlers.delete(session);
+}
+
+function dispatchAfterMongoCommitHandlers(session: ClientSession): void {
+  const handlers = afterCommitHandlers.get(session);
+  afterCommitHandlers.delete(session);
+  if (!handlers) return;
+  for (const handler of handlers.values()) {
+    try {
+      handler();
+    } catch {
+      // Post-commit delivery is best effort; persistence has already committed.
+    }
+  }
+}
+
+export type MongoTransactionDependencies = {
   transactionsExplicitlyEnabled: () => boolean;
   isConnected: () => boolean;
   inspectTopology: () => Promise<MongoTransactionTopology>;
@@ -79,7 +113,7 @@ function readTopologyReply(value: Record<string, unknown>): MongoTransactionTopo
   };
 }
 
-const defaultDependencies: TransactionDependencies = {
+const defaultDependencies: MongoTransactionDependencies = {
   transactionsExplicitlyEnabled: () => process.env.MONGODB_TRANSACTIONS_ENABLED === "true",
   isConnected: isDatabaseConnected,
   async inspectTopology() {
@@ -91,29 +125,35 @@ const defaultDependencies: TransactionDependencies = {
   startSession: () => mongoose.connection.startSession(),
 };
 
+export async function assertMongoTransactionSupport(
+  dependencies: MongoTransactionDependencies = defaultDependencies,
+): Promise<void> {
+  if (!dependencies.transactionsExplicitlyEnabled()) {
+    throw new MongoTransactionError("transaction_unsupported");
+  }
+  if (!dependencies.isConnected()) throw new MongoTransactionError("transaction_unavailable");
+
+  let topology: MongoTransactionTopology;
+  try {
+    topology = await dependencies.inspectTopology();
+  } catch {
+    throw new MongoTransactionError("transaction_unavailable");
+  }
+  if (!supportsTransactions(topology)) {
+    throw new MongoTransactionError("transaction_unsupported");
+  }
+}
+
 /**
  * Runs only database work in a MongoDB transaction. The callback may be retried by the
  * MongoDB driver, so it must have no external side effects and every operation must use
  * the provided ClientSession explicitly.
  */
-export function createMongoTransactionBoundary(dependencies: TransactionDependencies) {
+export function createMongoTransactionBoundary(dependencies: MongoTransactionDependencies) {
   return async function withMongoTransaction<T>(
     work: (session: ClientSession) => Promise<T>,
   ): Promise<T> {
-    if (!dependencies.transactionsExplicitlyEnabled()) {
-      throw new MongoTransactionError("transaction_unsupported");
-    }
-    if (!dependencies.isConnected()) throw new MongoTransactionError("transaction_unavailable");
-
-    let topology: MongoTransactionTopology;
-    try {
-      topology = await dependencies.inspectTopology();
-    } catch {
-      throw new MongoTransactionError("transaction_unavailable");
-    }
-    if (!supportsTransactions(topology)) {
-      throw new MongoTransactionError("transaction_unsupported");
-    }
+    await assertMongoTransactionSupport(dependencies);
 
     let session: ClientSession;
     try {
@@ -125,8 +165,10 @@ export function createMongoTransactionBoundary(dependencies: TransactionDependen
     let callbackStarted = false;
     let callbackFailed = false;
     let callbackFailure: unknown;
+    let committed = false;
     try {
-      return await session.withTransaction(async (activeSession) => {
+      const result = await session.withTransaction(async (activeSession) => {
+        clearAfterMongoCommitHandlers(activeSession);
         callbackStarted = true;
         try {
           return await work(activeSession);
@@ -140,12 +182,15 @@ export function createMongoTransactionBoundary(dependencies: TransactionDependen
         readConcern: { level: "snapshot" },
         writeConcern: { w: "majority" },
       }) as T;
+      committed = true;
+      return result;
     } catch (error) {
+      clearAfterMongoCommitHandlers(session);
       if (hasErrorLabel(error, "UnknownTransactionCommitResult")) {
         throw new MongoTransactionError("transaction_commit_unknown");
       }
       if (callbackFailed && callbackFailure === error) {
-        throw new MongoTransactionError("transaction_aborted");
+        throw new MongoTransactionError("transaction_aborted", callbackFailure);
       }
       if (hasUnsupportedTransactionCode(error)) {
         throw new MongoTransactionError("transaction_unsupported");
@@ -154,6 +199,8 @@ export function createMongoTransactionBoundary(dependencies: TransactionDependen
       throw new MongoTransactionError("transaction_unavailable");
     } finally {
       await session.endSession().catch(() => undefined);
+      if (committed) dispatchAfterMongoCommitHandlers(session);
+      else clearAfterMongoCommitHandlers(session);
     }
   };
 }

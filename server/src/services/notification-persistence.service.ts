@@ -9,6 +9,8 @@ import {
   ensureNotificationIndexes,
   type NotificationDocument,
 } from "../models/notification.model.js";
+import { registerAfterMongoCommit } from "./mongo-transaction.service.js";
+import { realtimeEventPublisher } from "./realtime-event-publisher.js";
 
 export type NotificationPage = Readonly<{ items: readonly NotificationRecord[]; totalItems: number }>;
 
@@ -101,7 +103,11 @@ export function createMongooseNotificationPersistence(
         readAt: null,
       }], { session });
       if (!created) throw new Error("Notification event was not persisted.");
-      return toNotification(created);
+      const notification = toNotification(created);
+      registerAfterMongoCommit(session, `${notification.userId}:${notification.sourceEventId}`, () => {
+        realtimeEventPublisher.publishNotification(notification);
+      });
+      return notification;
     },
     async listForUser(userId, query) {
       const filter = buildFilter(userId, query);

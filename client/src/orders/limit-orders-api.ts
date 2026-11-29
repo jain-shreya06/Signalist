@@ -1,6 +1,15 @@
 import { MARKET_DATA_EXCHANGES, normalizeInstrumentIdentity, type InstrumentIdentity } from "../market-data/market-data-api";
 
-export type LimitOrderStatus = "PENDING" | "PARTIALLY_FILLED" | "FILLED" | "CANCELLED" | "REJECTED" | "EXPIRED";
+export type LimitOrderStatus = "PENDING" | "PARTIALLY_FILLED" | "FILLED" | "CANCELLED" | "REJECTED" | "EXPIRED" | "RECONCILIATION_REQUIRED";
+export type ConditionalOrderMonitoringStatus =
+  | "not_applicable"
+  | "worker_disabled"
+  | "provider_unavailable"
+  | "provider_disconnected"
+  | "not_currently_subscribed"
+  | "waiting_for_fresh_quote"
+  | "fresh_data_available"
+  | "status_unavailable";
 
 export type LimitOrder = Readonly<{
   id: string;
@@ -20,9 +29,11 @@ export type LimitOrder = Readonly<{
   bracketOcoPeerOrderId: string | null;
   bracketActive: boolean | null;
   status: LimitOrderStatus;
+  conditionalMonitoringStatus: ConditionalOrderMonitoringStatus;
   expiresAt: string | null;
   cancelledAt: string | null;
   expiredAt: string | null;
+  reconciliationRequiredAt: string | null;
   createdAt: string;
   updatedAt: string;
 }>;
@@ -69,7 +80,7 @@ export function normalizeLimitOrderInstrument(value: unknown): InstrumentIdentit
 export function parseLimitOrder(value: unknown): LimitOrder | null {
   if (!isRecord(value)) return null;
   const instrument = normalizeLimitOrderInstrument(value);
-  const statuses: readonly string[] = ["PENDING", "PARTIALLY_FILLED", "FILLED", "CANCELLED", "REJECTED", "EXPIRED"];
+  const statuses: readonly string[] = ["PENDING", "PARTIALLY_FILLED", "FILLED", "CANCELLED", "REJECTED", "EXPIRED", "RECONCILIATION_REQUIRED"];
   const optionalOrderId = (id: unknown): id is string | null => id === null || (typeof id === "string" && ORDER_ID.test(id));
   const roles: readonly string[] = ["ENTRY", "TAKE_PROFIT", "STOP_LOSS"];
   const bracketRole = value.bracketRole;
@@ -79,6 +90,17 @@ export function parseLimitOrder(value: unknown): LimitOrder | null {
   const bracketParentOrderId = value.bracketParentOrderId;
   const bracketOcoPeerOrderId = value.bracketOcoPeerOrderId;
   const bracketActive = value.bracketActive;
+  const monitoringStatuses: readonly string[] = [
+    "not_applicable",
+    "worker_disabled",
+    "provider_unavailable",
+    "provider_disconnected",
+    "not_currently_subscribed",
+    "waiting_for_fresh_quote",
+    "fresh_data_available",
+    "status_unavailable",
+  ];
+  const conditionalMonitoringStatus = value.conditionalMonitoringStatus ?? "status_unavailable";
   const bracketMetadataValid = bracketRole === null
     ? bracketId === null && bracketTakeProfitOrderId === null && bracketStopLossOrderId === null &&
       bracketParentOrderId === null && bracketOcoPeerOrderId === null && bracketActive === null
@@ -99,12 +121,18 @@ export function parseLimitOrder(value: unknown): LimitOrder | null {
     typeof value.filledQuantity !== "number" || !Number.isSafeInteger(value.filledQuantity) ||
     value.filledQuantity < 0 || value.filledQuantity > value.quantity ||
     !statuses.includes(String(value.status)) ||
+    !monitoringStatuses.includes(String(conditionalMonitoringStatus)) ||
     !isOptionalPositivePaise(value.limitPricePaise) || !isOptionalPositivePaise(value.stopPricePaise) ||
     (value.orderType === "LIMIT" && value.limitPricePaise === null) ||
     (value.orderType !== "LIMIT" && value.limitPricePaise !== null) ||
     (value.orderType === "STOP_LOSS" && value.stopPricePaise === null) ||
     (value.orderType !== "STOP_LOSS" && value.stopPricePaise !== null) ||
     !isOptionalDate(value.expiresAt) || !isOptionalDate(value.cancelledAt) || !isOptionalDate(value.expiredAt) ||
+    !isOptionalDate(value.reconciliationRequiredAt) ||
+    (value.status === "RECONCILIATION_REQUIRED" && value.reconciliationRequiredAt === null) ||
+    (value.status !== "RECONCILIATION_REQUIRED" && value.reconciliationRequiredAt !== null) ||
+    (value.status === "RECONCILIATION_REQUIRED" &&
+      (value.filledQuantity !== 0 || value.orderType === "MARKET")) ||
     !bracketMetadataValid ||
     !isDateString(value.createdAt) || !isDateString(value.updatedAt)
   ) return null;
@@ -126,9 +154,11 @@ export function parseLimitOrder(value: unknown): LimitOrder | null {
     bracketOcoPeerOrderId: bracketOcoPeerOrderId as string | null,
     bracketActive: bracketActive as boolean | null,
     status: value.status as LimitOrderStatus,
+    conditionalMonitoringStatus: conditionalMonitoringStatus as ConditionalOrderMonitoringStatus,
     expiresAt: value.expiresAt,
     cancelledAt: value.cancelledAt,
     expiredAt: value.expiredAt,
+    reconciliationRequiredAt: value.reconciliationRequiredAt,
     createdAt: value.createdAt,
     updatedAt: value.updatedAt,
   };

@@ -96,6 +96,7 @@ function OrderHistoryTable({ orders }: Readonly<{ orders: readonly OrderHistoryI
         const terminal = [
           order.cancelledAt ? `Cancelled ${displayTimestamp(order.cancelledAt)}` : null,
           order.expiredAt ? `Expired ${displayTimestamp(order.expiredAt)}` : null,
+          order.reconciliationRequiredAt ? `Held for reconciliation ${displayTimestamp(order.reconciliationRequiredAt)}` : null,
           order.completedAt ? `Completed ${displayTimestamp(order.completedAt)}` : null,
           order.rejectedAt ? `Rejected ${displayTimestamp(order.rejectedAt)}` : null,
         ].filter((entry): entry is string => entry !== null);
@@ -106,7 +107,9 @@ function OrderHistoryTable({ orders }: Readonly<{ orders: readonly OrderHistoryI
           <td>{order.orderType}<small>{relationship}</small></td>
           <td>{order.quantity} requested<small>{order.filledQuantity} filled · {order.remainingQuantity} remaining</small></td>
           <td>{price}</td>
-          <td><span className={`history-status history-status-${order.status.toLowerCase()}`}>{order.status}</span></td>
+          <td><span className={`history-status history-status-${order.status.toLowerCase()}`}>{order.status}</span>
+            {order.status === "RECONCILIATION_REQUIRED" && <small>Reservation retained; server-side review required.</small>}
+          </td>
           <td>{displayTimestamp(order.createdAt)}<small>Updated {displayTimestamp(order.updatedAt)}</small></td>
           <td>{terminal.length > 0 ? terminal.map((item) => <small key={item}>{item}</small>) : "—"}</td>
         </tr>;
@@ -194,8 +197,8 @@ export function HistoryPage() {
       <button type="button" role="tab" aria-selected={tab === "trades"} className={tab === "trades" ? "history-tab history-tab-active" : "history-tab"} onClick={() => changeTab("trades")}>Executed trades</button>
     </div>
     <p className="history-explainer">{tab === "orders"
-      ? "Orders record requests and their lifecycle. A filled order is not shown here as an execution unless a persisted trade record exists."
-      : "Only persisted executions are shown. Pending, cancelled, expired, and rejected orders are not trades; fees, taxes, and profit or loss are not calculated here."}</p>
+      ? "Orders record requests and their lifecycle. A filled order is not shown here as an execution unless a persisted trade record exists. Orders held for reconciliation retain reservations and require server-side review."
+      : "Only persisted executions are shown. Pending, cancelled, expired, rejected, and reconciliation-required orders are not trades; fees, taxes, and profit or loss are not calculated here."}</p>
 
     <form className="history-filters" onSubmit={applyFilters}>
       <div className="history-field"><label htmlFor="history-exchange">Exchange</label><select id="history-exchange" value={draft.exchange} onChange={(event) => setDraft({ ...draft, exchange: event.target.value })}><option value="ALL">All exchanges</option><option value="NSE">NSE</option><option value="BSE">BSE</option></select></div>
@@ -203,7 +206,7 @@ export function HistoryPage() {
       <div className="history-field"><label htmlFor="history-side">Side</label><select id="history-side" value={draft.side} onChange={(event) => setDraft({ ...draft, side: event.target.value })}><option value="ALL">Buy and sell</option><option value="BUY">BUY</option><option value="SELL">SELL</option></select></div>
       {tab === "orders" && <>
         <div className="history-field"><label htmlFor="history-order-type">Order type</label><select id="history-order-type" value={draft.orderType} onChange={(event) => setDraft({ ...draft, orderType: event.target.value })}><option value="ALL">All types</option><option value="MARKET">MARKET</option><option value="LIMIT">LIMIT</option><option value="STOP_LOSS">STOP_LOSS</option></select></div>
-        <div className="history-field"><label htmlFor="history-status">Status</label><select id="history-status" value={draft.status} onChange={(event) => setDraft({ ...draft, status: event.target.value })}><option value="ALL">All statuses</option><option value="PENDING">PENDING</option><option value="PARTIALLY_FILLED">PARTIALLY_FILLED</option><option value="FILLED">FILLED</option><option value="CANCELLED">CANCELLED</option><option value="EXPIRED">EXPIRED</option><option value="REJECTED">REJECTED</option></select></div>
+        <div className="history-field"><label htmlFor="history-status">Status</label><select id="history-status" value={draft.status} onChange={(event) => setDraft({ ...draft, status: event.target.value })}><option value="ALL">All statuses</option><option value="PENDING">PENDING</option><option value="PARTIALLY_FILLED">PARTIALLY_FILLED</option><option value="FILLED">FILLED</option><option value="CANCELLED">CANCELLED</option><option value="EXPIRED">EXPIRED</option><option value="REJECTED">REJECTED</option><option value="RECONCILIATION_REQUIRED">RECONCILIATION_REQUIRED</option></select></div>
       </>}
       <div className="history-field"><label htmlFor="history-from">From date</label><input id="history-from" type="date" value={draft.from} onChange={(event) => setDraft({ ...draft, from: event.target.value })} /></div>
       <div className="history-field"><label htmlFor="history-to">To date</label><input id="history-to" type="date" value={draft.to} onChange={(event) => setDraft({ ...draft, to: event.target.value })} /></div>

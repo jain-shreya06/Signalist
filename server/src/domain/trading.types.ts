@@ -24,6 +24,7 @@ export const ORDER_STATUSES = [
   "CANCELLED",
   "REJECTED",
   "EXPIRED",
+  "RECONCILIATION_REQUIRED",
 ] as const;
 export type OrderStatus = (typeof ORDER_STATUSES)[number];
 
@@ -47,6 +48,7 @@ export interface Order {
   expiresAt?: Date;
   cancelledAt?: Date;
   expiredAt?: Date;
+  reconciliationRequiredAt?: Date;
   status: OrderStatus;
   idempotencyRecordId?: Types.ObjectId;
   rejectionCode?: string;

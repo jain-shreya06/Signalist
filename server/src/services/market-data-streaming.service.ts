@@ -5,7 +5,15 @@ import {
 import type {
   InstrumentIdentity,
   MarketDataPriceEvent,
+  ProviderCapabilityDescriptor,
 } from "../domain/market-data/market-data.types.js";
+import type { NotificationRecord } from "../domain/notifications.js";
+import type {
+  InternalRealtimeEvent,
+  InternalRealtimeEventHandler,
+  NotificationReadStatePayload,
+  PriceAlertLifecyclePayload,
+} from "../realtime/realtime-contracts.js";
 import type { QuoteCache } from "./market-data-quote-cache.js";
 import {
   DEFAULT_QUOTE_CACHE_TTL_MS,
@@ -34,6 +42,7 @@ export type MarketDataStreamProviderHandlers = Readonly<{
 
 export interface MarketDataStreamingProvider {
   readonly providerId: string;
+  readonly capabilities?: ProviderCapabilityDescriptor;
   start(handlers: MarketDataStreamProviderHandlers): Promise<void>;
   subscribe(instrument: InstrumentIdentity): Promise<boolean>;
   unsubscribe(instrument: InstrumentIdentity): Promise<boolean>;
@@ -41,7 +50,7 @@ export interface MarketDataStreamingProvider {
 }
 
 export interface MarketDataEventPublisher {
-  publish(event: MarketDataPriceEvent): void;
+  publish(event: MarketDataPriceEvent): void | PromiseLike<void>;
 }
 
 export type MarketDataEventHandler = (event: MarketDataPriceEvent) => void | PromiseLike<void>;
@@ -55,8 +64,31 @@ function copyEvent(event: MarketDataPriceEvent): MarketDataPriceEvent {
   };
 }
 
+function copyNotification(notification: NotificationRecord): NotificationRecord {
+  return {
+    ...notification,
+    createdAt: new Date(notification.createdAt.getTime()),
+    readAt: notification.readAt ? new Date(notification.readAt.getTime()) : null,
+  };
+}
+
+function copyInternalEvent(event: InternalRealtimeEvent): InternalRealtimeEvent {
+  if (event.type === "market_data_price") {
+    return { type: event.type, event: copyEvent(event.event) };
+  }
+  if (event.type === "notification_persisted") {
+    return { type: event.type, notification: copyNotification(event.notification) };
+  }
+  return {
+    ...event,
+    payload: { ...event.payload },
+    occurredAt: new Date(event.occurredAt.getTime()),
+  };
+}
+
 export class InMemoryMarketDataEventPublisher implements MarketDataEventPublisher {
   private readonly handlers = new Set<MarketDataEventHandler>();
+  private readonly realtimeHandlers = new Set<InternalRealtimeEventHandler>();
 
   constructor(private readonly onConsumerError: (error: unknown) => void = () => undefined) {}
 
@@ -65,10 +97,59 @@ export class InMemoryMarketDataEventPublisher implements MarketDataEventPublishe
     return () => this.handlers.delete(handler);
   }
 
-  publish(event: MarketDataPriceEvent): void {
-    for (const handler of this.handlers) {
+  subscribeRealtime(handler: InternalRealtimeEventHandler): () => void {
+    this.realtimeHandlers.add(handler);
+    return () => this.realtimeHandlers.delete(handler);
+  }
+
+  async publish(event: MarketDataPriceEvent): Promise<void> {
+    for (const handler of [...this.handlers]) {
       try {
-        const result = handler(copyEvent(event));
+        await handler(copyEvent(event));
+      } catch (error) {
+        this.reportConsumerError(error);
+        throw error;
+      }
+    }
+    this.dispatchRealtime({ type: "market_data_price", event });
+  }
+
+  publishNotification(notification: NotificationRecord): void {
+    this.dispatchRealtime({ type: "notification_persisted", notification });
+  }
+
+  publishNotificationReadState(
+    userId: string,
+    payload: NotificationReadStatePayload,
+    eventId: string,
+    occurredAt: Date,
+  ): void {
+    this.dispatchRealtime({ type: "notification_read_state", userId, payload, eventId, occurredAt });
+  }
+
+  publishPriceAlertLifecycle(
+    userId: string,
+    payload: PriceAlertLifecyclePayload,
+    eventId: string,
+    occurredAt: Date,
+  ): void {
+    this.dispatchRealtime({ type: "price_alert_lifecycle", userId, payload, eventId, occurredAt });
+  }
+
+  publishWatchlistChanged(userId: string, eventId: string, occurredAt: Date): void {
+    this.dispatchRealtime({
+      type: "watchlist_changed",
+      userId,
+      payload: { changed: true },
+      eventId,
+      occurredAt,
+    });
+  }
+
+  private dispatchRealtime(event: InternalRealtimeEvent): void {
+    for (const handler of this.realtimeHandlers) {
+      try {
+        const result = handler(copyInternalEvent(event));
         if (result && typeof result.then === "function") {
           void Promise.resolve(result).catch((error: unknown) => this.reportConsumerError(error));
         }
@@ -93,12 +174,24 @@ export type MarketDataStreamingServiceOptions = Readonly<{
   maxStalenessMs?: number;
   maxSubscriptions?: number;
   maxRememberedEvents?: number;
+  persistEvent?: (event: MarketDataPriceEvent, scheduledAt: Date) => void | PromiseLike<void>;
   onStatus?: (status: MarketDataStreamStatus) => void;
 }>;
 
 export type MarketDataStreamAcceptResult =
   | { accepted: true; cached: boolean }
-  | { accepted: false; reason: "invalid_event" | "stale_event" | "future_event" | "duplicate" | "out_of_order" };
+  | { accepted: false; reason: "invalid_event" | "stale_event" | "future_event" | "duplicate" | "out_of_order" | "event_persistence_failed" };
+
+export type CachedMarketDataPriceSnapshot = Readonly<{
+  event: MarketDataPriceEvent;
+  freshness: "fresh" | "stale";
+  freshUntil: Date;
+}>;
+
+export type MarketDataPriceFreshness = Readonly<{
+  freshness: "fresh" | "stale";
+  freshUntil: Date;
+}>;
 
 function instrumentKey(instrument: InstrumentIdentity): string {
   return JSON.stringify([instrument.exchange, instrument.symbol]);
@@ -110,8 +203,10 @@ export class MarketDataStreamingService {
   private readonly maxStalenessMs: number;
   private readonly maxSubscriptions: number;
   private readonly maxRememberedEvents: number;
+  private readonly persistEvent: MarketDataStreamingServiceOptions["persistEvent"];
   private readonly onStatus: ((status: MarketDataStreamStatus) => void) | undefined;
   private readonly subscriptions = new Map<string, InstrumentIdentity>();
+  private readonly subscriptionReferences = new Map<string, Set<string>>();
   private readonly subscriptionOperations = new Map<string, Promise<boolean>>();
   private readonly eventQueues = new Map<string, Promise<void>>();
   private readonly seenEventIds = new Set<string>();
@@ -130,6 +225,7 @@ export class MarketDataStreamingService {
     this.maxStalenessMs = options.maxStalenessMs ?? DEFAULT_QUOTE_MAX_STALENESS_MS;
     this.maxSubscriptions = options.maxSubscriptions ?? 50;
     this.maxRememberedEvents = options.maxRememberedEvents ?? 5_000;
+    this.persistEvent = options.persistEvent;
     this.onStatus = options.onStatus;
     if (
       !Number.isSafeInteger(this.cacheTtlMs) || this.cacheTtlMs < 1 ||
@@ -141,6 +237,45 @@ export class MarketDataStreamingService {
 
   getStatus(): MarketDataStreamStatus {
     return { ...this.status };
+  }
+
+  async getCachedPriceEvent(instrumentValue: unknown): Promise<MarketDataPriceEvent | undefined> {
+    return (await this.getCachedPriceSnapshot(instrumentValue))?.event;
+  }
+
+  async getCachedPriceSnapshot(instrumentValue: unknown): Promise<CachedMarketDataPriceSnapshot | undefined> {
+    const validated = validateInstrumentIdentity(instrumentValue);
+    if (!validated.success) return undefined;
+    let now: Date;
+    try {
+      now = this.clock();
+      if (!(now instanceof Date) || !Number.isFinite(now.getTime())) return undefined;
+      const cached = await this.cache.getPriceEvent(
+        this.provider.providerId,
+        validated.instrument,
+        now,
+        this.maxStalenessMs,
+      );
+      if (!cached) return undefined;
+      return {
+        event: copyEvent(cached.event),
+        freshness: cached.freshUntil > now.getTime() ? "fresh" : "stale",
+        freshUntil: new Date(cached.freshUntil),
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  getPriceEventFreshness(event: MarketDataPriceEvent): MarketDataPriceFreshness {
+    const freshUntil = new Date(event.providerAt.getTime() + this.cacheTtlMs);
+    let nowMs: number;
+    try {
+      nowMs = this.clock().getTime();
+    } catch {
+      nowMs = Number.NaN;
+    }
+    return { freshness: Number.isFinite(nowMs) && nowMs < freshUntil.getTime() ? "fresh" : "stale", freshUntil };
   }
 
   async start(): Promise<void> {
@@ -159,17 +294,41 @@ export class MarketDataStreamingService {
   }
 
   async subscribe(instrumentValue: unknown): Promise<boolean> {
+    return this.retainConsumer(instrumentValue, "socket-io");
+  }
+
+  async retainConsumer(instrumentValue: unknown, consumerId: unknown): Promise<boolean> {
     const validated = validateInstrumentIdentity(instrumentValue);
-    if (!validated.success) return false;
+    if (!validated.success || typeof consumerId !== "string" || !/^[a-zA-Z0-9._:-]{1,128}$/.test(consumerId)) return false;
     const instrument = validated.instrument;
     const key = instrumentKey(instrument);
-    if (this.subscriptions.has(key)) return true;
+    const references = this.subscriptionReferences.get(key);
+    if (references?.has(consumerId)) return true;
     const pending = this.subscriptionOperations.get(key);
-    if (pending) return pending;
+    if (pending) {
+      try {
+        await pending;
+      } catch {
+        return false;
+      }
+      return this.retainConsumer(instrument, consumerId);
+    }
+    if (references && references.size > 0) {
+      if (references.size >= 32) return false;
+      references.add(consumerId);
+      return true;
+    }
+    if (this.subscriptions.has(key)) {
+      this.subscriptionReferences.set(key, new Set([consumerId]));
+      return true;
+    }
     if (this.subscriptions.size + this.subscriptionOperations.size >= this.maxSubscriptions) return false;
 
     const operation = Promise.resolve().then(() => this.provider.subscribe(instrument)).then((subscribed) => {
-      if (subscribed) this.subscriptions.set(key, instrument);
+      if (subscribed) {
+        this.subscriptions.set(key, instrument);
+        this.subscriptionReferences.set(key, new Set([consumerId]));
+      }
       return subscribed;
     }).catch(() => false).finally(() => this.subscriptionOperations.delete(key));
     this.subscriptionOperations.set(key, operation);
@@ -177,8 +336,12 @@ export class MarketDataStreamingService {
   }
 
   async unsubscribe(instrumentValue: unknown): Promise<boolean> {
+    return this.releaseConsumer(instrumentValue, "socket-io");
+  }
+
+  async releaseConsumer(instrumentValue: unknown, consumerId: unknown): Promise<boolean> {
     const validated = validateInstrumentIdentity(instrumentValue);
-    if (!validated.success) return false;
+    if (!validated.success || typeof consumerId !== "string" || !/^[a-zA-Z0-9._:-]{1,128}$/.test(consumerId)) return false;
     const instrument = validated.instrument;
     const key = instrumentKey(instrument);
     const pending = this.subscriptionOperations.get(key);
@@ -188,10 +351,20 @@ export class MarketDataStreamingService {
       } catch {
         return false;
       }
+      return this.releaseConsumer(instrument, consumerId);
+    }
+    const references = this.subscriptionReferences.get(key);
+    if (!references?.has(consumerId)) return false;
+    if (references.size > 1) {
+      references.delete(consumerId);
+      return true;
     }
     if (!this.subscriptions.has(key)) return false;
     const operation = Promise.resolve().then(() => this.provider.unsubscribe(instrument)).then((unsubscribed) => {
-      if (unsubscribed) this.subscriptions.delete(key);
+      if (unsubscribed) {
+        this.subscriptions.delete(key);
+        this.subscriptionReferences.delete(key);
+      }
       return unsubscribed;
     }).catch(() => false).finally(() => this.subscriptionOperations.delete(key));
     this.subscriptionOperations.set(key, operation);
@@ -205,6 +378,7 @@ export class MarketDataStreamingService {
       await this.provider.close();
     } finally {
       this.subscriptions.clear();
+      this.subscriptionReferences.clear();
       this.subscriptionOperations.clear();
       this.updateStatus({ state: "closed", reason: "closed", attempt: 0 });
     }
@@ -256,6 +430,12 @@ export class MarketDataStreamingService {
       return { accepted: false, reason: "out_of_order" };
     }
 
+    try {
+      await this.persistEvent?.(copyEvent(event), new Date(event.receivedAt.getTime()));
+    } catch {
+      return { accepted: false, reason: "event_persistence_failed" };
+    }
+
     let cached = false;
     try {
       cached = await this.cache.setPriceEvent(
@@ -289,12 +469,12 @@ export class MarketDataStreamingService {
       }
     }
 
-    this.rememberEvent(eventKey, identity, providerAtMs);
     try {
-      this.publisher.publish(copyEvent(event));
+      await this.publisher.publish(copyEvent(event));
     } catch {
-      // Publication failures must not interrupt ingestion or trigger reconnect loops.
+      return { accepted: false, reason: "event_persistence_failed" };
     }
+    this.rememberEvent(eventKey, identity, providerAtMs);
     return { accepted: true, cached };
   }
 

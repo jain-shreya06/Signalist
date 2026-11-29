@@ -8,6 +8,7 @@ import {
   type WatchlistSnapshot,
   type WatchlistSummary,
 } from "../domain/watchlists/watchlist.types.js";
+import type { InstrumentIdentity } from "../domain/market-data/market-data.types.js";
 
 export type WatchlistMutationKind =
   | "created"
@@ -95,6 +96,7 @@ function errorForMutation(kind: WatchlistMutationKind): WatchlistErrorCode {
 export function createWatchlistService(
   repository: WatchlistRepository,
   clock: () => Date = () => new Date(),
+  onChanged: (userId: string) => void = () => undefined,
 ) {
   async function safely<T>(operation: () => Promise<T>): Promise<WatchlistServiceResult<T>> {
     try {
@@ -107,6 +109,31 @@ export function createWatchlistService(
   async function list(userId: string): Promise<WatchlistServiceResult<readonly WatchlistSummary[]>> {
     if (!isValidUserId(userId)) return { success: false, error: "unauthorized" };
     return safely(async () => (await repository.listForUser(userId)).watchlists.map(summarize));
+  }
+
+  async function listInstrumentIdentities(userId: string): Promise<WatchlistServiceResult<readonly InstrumentIdentity[]>> {
+    if (!isValidUserId(userId)) return { success: false, error: "unauthorized" };
+    return safely(async () => {
+      const snapshot = await repository.listForUser(userId);
+      const identities = new Map<string, InstrumentIdentity>();
+      for (const watchlist of snapshot.watchlists) {
+        for (const instrument of watchlist.instruments) {
+          identities.set(JSON.stringify([instrument.exchange, instrument.symbol]), {
+            exchange: instrument.exchange,
+            symbol: instrument.symbol,
+          });
+        }
+      }
+      return [...identities.values()];
+    });
+  }
+
+  function notifyChanged(userId: string): void {
+    try {
+      onChanged(userId);
+    } catch {
+      // A realtime notification must not change the persisted mutation result.
+    }
   }
 
   async function get(userId: string, watchlistId: string): Promise<WatchlistServiceResult<WatchlistRecord>> {
@@ -127,6 +154,7 @@ export function createWatchlistService(
     const mutation = await safely(() => repository.createForUser(userId, normalized.name, normalized.nameKey, clock()));
     if (!mutation.success) return mutation;
     if (mutation.value !== "created") return { success: false, error: errorForMutation(mutation.value) };
+    notifyChanged(userId);
     const snapshot = await safely(() => repository.listForUser(userId));
     if (!snapshot.success) return snapshot;
     const created = snapshot.value.watchlists.find((item) => item.nameKey === normalized.nameKey);
@@ -152,6 +180,7 @@ export function createWatchlistService(
     ));
     if (!mutation.success) return mutation;
     if (mutation.value !== "updated") return { success: false, error: errorForMutation(mutation.value) };
+    notifyChanged(userId);
     return get(userId, watchlistId);
   }
 
@@ -160,6 +189,7 @@ export function createWatchlistService(
     if (!isWatchlistId(watchlistId)) return { success: false, error: "watchlist_not_found" };
     const mutation = await safely(() => repository.deleteForUser(userId, watchlistId));
     if (!mutation.success) return mutation;
+    if (mutation.value === "deleted") notifyChanged(userId);
     return mutation.value === "deleted"
       ? { success: true, value: { deleted: true } }
       : { success: false, error: errorForMutation(mutation.value) };
@@ -179,6 +209,7 @@ export function createWatchlistService(
     ));
     if (!mutation.success) return mutation;
     if (mutation.value !== "updated") return { success: false, error: errorForMutation(mutation.value) };
+    notifyChanged(userId);
     const watchlist = await get(userId, watchlistId);
     if (!watchlist.success) return watchlist;
     const instrument = [...watchlist.value.instruments].reverse().find((item) =>
@@ -200,6 +231,7 @@ export function createWatchlistService(
       userId, watchlistId, validated.instrument.exchange, validated.instrument.symbol, clock(),
     ));
     if (!mutation.success) return mutation;
+    if (mutation.value === "updated") notifyChanged(userId);
     return mutation.value === "updated"
       ? { success: true, value: { removed: true } }
       : { success: false, error: errorForMutation(mutation.value) };
@@ -229,6 +261,7 @@ export function createWatchlistService(
     ));
     if (!mutation.success) return mutation;
     if (mutation.value !== "updated") return { success: false, error: errorForMutation(mutation.value) };
+    notifyChanged(userId);
     return list(userId);
   }
 
@@ -260,11 +293,13 @@ export function createWatchlistService(
     ));
     if (!mutation.success) return mutation;
     if (mutation.value !== "updated") return { success: false, error: errorForMutation(mutation.value) };
+    notifyChanged(userId);
     return get(userId, watchlistId);
   }
 
   return Object.freeze({
     list,
+    listInstrumentIdentities,
     get,
     create,
     rename,

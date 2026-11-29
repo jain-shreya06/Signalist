@@ -1,6 +1,36 @@
 export const MARKET_DATA_EXCHANGES = ["NSE", "BSE"] as const;
 export type MarketDataExchange = (typeof MARKET_DATA_EXCHANGES)[number];
 
+export type ProviderCapabilityStatus = "conditionally_available" | "unsupported";
+export type ProviderExchangeEvidence = "claimed" | "verified" | "unverified" | "unsupported";
+export type ProviderCapabilityDescriptor = Readonly<{
+  adapterImplementation: Readonly<{
+    quotes: boolean;
+    candles: boolean;
+    streaming: boolean;
+  }>;
+  credentialsConfigured: boolean;
+  authenticationEvidence: "observed_for_single_request" | "not_observed" | "not_probed";
+  exchangeCoverage: Readonly<{
+    nse: ProviderExchangeEvidence;
+    bse: ProviderExchangeEvidence;
+  }>;
+  mappingConfidence: "explicit_but_unverified" | "unavailable";
+  timestampSemantics: "provider_defined" | "operator_attested" | "unverified" | "unavailable";
+  timestampFreshness: "independently_attested" | "not_attested" | "unverified" | "unavailable";
+  rateLimits: "known" | "unknown";
+  providerAvailability: "configured" | "unconfigured" | "disabled" | "not_probed";
+  entitlement: "operator_attested" | "unverified" | "not_configured";
+  quotes: ProviderCapabilityStatus;
+  candles: ProviderCapabilityStatus;
+  streaming: ProviderCapabilityStatus;
+  nse: ProviderCapabilityStatus;
+  bse: ProviderCapabilityStatus;
+  instrumentMapping: "explicit_per_instrument" | "unavailable";
+  sourceTimestamp: "provider_timestamp" | "operator_attestation_required" | "unavailable";
+  marketDepth: "unsupported";
+}>;
+
 export type MarketDataCurrency = "INR";
 export type DataMode = "realtime" | "delayed";
 export type HistoricalDataMode = "realtime" | "delayed" | "end_of_day";

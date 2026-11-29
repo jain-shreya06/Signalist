@@ -10,7 +10,7 @@ The targeted pre-change inspection found no Task 11 alert model, service, routes
 | Authenticated, user-owned CRUD | MISSING | Added session-protected routes and owner-scoped repository operations. |
 | Configuration and threshold validation | MISSING | Reused market-data identity validation and integer-paise rules. |
 | Idempotency/duplicate handling | MISSING | Added user/key unique index and request fingerprint replay checks. |
-| Evaluation boundary | MISSING | Added deterministic quote validator/evaluator and conditional trigger update; not connected to events. |
+| Evaluation boundary | MISSING | Added deterministic quote validator/evaluator and conditional trigger update; Task 10 later connected normalized events through durable evaluation jobs. |
 | Frontend | MISSING | Added protected create/list/edit/lifecycle interface and monitoring disclaimer. |
 | Alert tests/docs | MISSING | Added focused domain, service, persistence, route, and client tests plus this document. |
 
@@ -69,13 +69,13 @@ The service ensures declared indexes before operations. Index definitions are co
 
 ## Evaluation and notifications boundary
 
-`evaluatePriceAlert` and the internal `evaluateObservation` service method form a future-facing boundary. They accept a quote using the existing market-data contract, require valid INR paise, provider provenance, canonical instrument identity, `fresh` freshness, non-future timestamps, and an observation timestamp within the existing freshness window. They then compare the real quote value and use a revision-checked, `ACTIVE`-only conditional transition. They are **not exposed as an API endpoint and are not connected to quote reads, provider events, subscriptions, timers, workers, or background processing**. Alerts remain active and untriggered until a future real-time task explicitly invokes this boundary with an acceptable observation.
+`evaluatePriceAlert` and the internal `evaluateObservation` method validate real quote evidence. Task 10 also connects `evaluateEvent` to durable `PRICE_ALERT_EVALUATION` jobs created from accepted normalized provider events. The worker uses the event's actual price, canonical exchange/symbol, provider provenance, source and receipt timestamps, and existing freshness checks; the alert transition remains owner/instrument/revision checked and one-time.
 
-No notification system was found in the inspected paths. Task 11 persists a genuine trigger transition only; it does not create notification records, send browser notifications, or claim delivery. A future Task 12/real-time integration can consume a narrow trigger result without adding a competing notification ledger.
+On a genuine trigger, the existing notification persistence integration writes the alert transition and its user-scoped notification in the same MongoDB transaction. Duplicate event/job retries cannot create a second trigger or notification. This integration is conditional, not an operational market-data claim: the worker is disabled by default, and current provider mappings/entitlements and authoritative exchange-session data are not established. No browser push is claimed; Socket.IO delivery remains best-effort with persisted HTTP resynchronization.
 
 ## Frontend
 
-The protected `/app/price-alerts` page supports NSE/BSE, symbol, ABOVE/BELOW, INR threshold, optional label, create, list pagination, edit, disable, re-enable, cancellation confirmation, refresh/retry, and loading/empty/error/success states. It shows trigger metadata only for records validated as `TRIGGERED` with both real trigger fields. INR output formats paise without floating-point calculations. The page explicitly says price monitoring and notifications are not active in this phase and does not display a fabricated current price.
+The protected `/app/price-alerts` page supports NSE/BSE, symbol, ABOVE/BELOW, INR threshold, optional label, create, list pagination, edit, disable, re-enable, cancellation confirmation, refresh/retry, and loading/empty/error/success states. It shows trigger metadata only for records validated as `TRIGGERED` with both real trigger fields. INR output formats paise without floating-point calculations. Automatic evaluation depends on the Task 10 worker and verified market-data/session prerequisites; the page does not display a fabricated current price.
 
 ## Tests and verification
 
@@ -95,7 +95,9 @@ These are newly executed results for this continuation, not historical test resu
 
 ## Explicitly deferred / limitations
 
-- Automatic market-event evaluation, provider subscriptions, Redis, WebSockets, Socket.IO, polling, workers, and browser push are not implemented.
+- Automatic market-event evaluation is integrated through the persistent Task 10 queue, but the worker is disabled by default and current provider/calendar prerequisites block operational claims. Redis remains postponed; no browser push is implemented.
 - A syntactically valid symbol is not evidence that NSE/BSE or a provider currently lists it.
 - Real MongoDB index creation and replica-set behavior have not been verified here.
 - No production-readiness claim is made.
+
+Task 11's historical verification results above predate the current remediation. No tests, builds, typechecks, lint, or runtime verification were run for the current remediation; project-wide testing remains deferred.

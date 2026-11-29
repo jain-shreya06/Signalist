@@ -342,6 +342,34 @@ test("persisted pending, cancelled, and expired STOP_LOSS orders remain valid", 
   assert.equal(new Order({ ...pending, status: "EXPIRED", expiredAt: EXECUTION_AT }).validateSync(), undefined);
 });
 
+test("reconciliation-held conditional orders require an explicit timestamp and keep zero fills", () => {
+  const pending = {
+    userId: "auth-user-1",
+    exchange: "NSE",
+    symbol: "RELIANCE",
+    side: "SELL",
+    orderType: "STOP_LOSS",
+    quantity: 2,
+    stopPricePaise: 12_500,
+  };
+
+  assert.equal(new Order({
+    ...pending,
+    status: "RECONCILIATION_REQUIRED",
+    reconciliationRequiredAt: EXECUTION_AT,
+  }).validateSync(), undefined);
+  assert.ok(new Order({
+    ...pending,
+    status: "RECONCILIATION_REQUIRED",
+  }).validateSync()?.errors.status);
+  assert.ok(new Order({
+    ...pending,
+    status: "RECONCILIATION_REQUIRED",
+    filledQuantity: 1,
+    reconciliationRequiredAt: EXECUTION_AT,
+  }).validateSync()?.errors.status);
+});
+
 test("persisted MARKET and LIMIT fills remain valid with execution provenance", () => {
   const filled = {
     userId: "auth-user-1",

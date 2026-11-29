@@ -3,13 +3,17 @@ import { createMarketOrderRequestFingerprint, isValidIdempotencyKey } from "../d
 import { validateMarketOrderRequest } from "../domain/market-order-request.js";
 import { calculateGrossExecutionValuePaise } from "../domain/trade-execution.js";
 import { validateOrderTransition } from "../domain/order-rules.js";
+import { validateMarketDataPriceEvent } from "../domain/market-data/market-data.validation.js";
 import {
   validateAggregateFillState,
   validateTradeMatchesOrder,
 } from "../domain/trade-rules.js";
 import type { ValidatedMarketOrderRequest } from "../domain/trading.types.js";
 import { getRevalidatedMarketOrderEligibilityResult } from "./market-order-eligibility.service.js";
-import { registerOrderLifecycleFillOperation } from "./order-lifecycle.internal.js";
+import {
+  registerOrderLifecycleConditionalFillOperation,
+  registerOrderLifecycleFillOperation,
+} from "./order-lifecycle.internal.js";
 import {
   Order,
   ensureOrderIndexes,
@@ -95,6 +99,7 @@ type OrderLifecycleDependencies = Readonly<{
     idempotencyRecordId: string,
     session: ClientSession,
   ) => Promise<OrderDocument | null>;
+  findOrderById: (orderId: string, session: ClientSession) => Promise<OrderDocument | null>;
   findOrder: (orderId: string, userId: string, session: ClientSession) => Promise<OrderDocument | null>;
   transitionPendingToFilled: (
     orderId: string,
@@ -103,12 +108,19 @@ type OrderLifecycleDependencies = Readonly<{
     execution: NonNullable<OrderDocument["execution"]>,
     completedAt: Date,
     session: ClientSession,
+    orderType?: "MARKET" | "LIMIT" | "STOP_LOSS",
   ) => Promise<boolean>;
   transitionPendingToRejected: (
     orderId: string,
     userId: string,
     rejectionCode: string,
     rejectedAt: Date,
+    session: ClientSession,
+  ) => Promise<boolean>;
+  transitionPendingToReconciliationRequired: (
+    orderId: string,
+    userId: string,
+    requiredAt: Date,
     session: ClientSession,
   ) => Promise<boolean>;
   createTrade: (fields: NewTradeFields, session: ClientSession) => Promise<TradeDocument>;
@@ -119,6 +131,8 @@ export type OrderLifecycleResult =
   | { kind: "created"; orderId: string; status: "PENDING" }
   | { kind: "filled"; orderId: string; tradeId: string; filledQuantity: number }
   | { kind: "rejected"; orderId: string; rejectionCode: string }
+  | { kind: "reconciliation_required"; orderId: string }
+  | { kind: "already_reconciliation_required"; orderId: string }
   | { kind: "invalid_input" }
   | { kind: "invalid_execution_evidence" }
   | { kind: "claim_not_available" }
@@ -190,6 +204,20 @@ function idempotencyRecordMatchesOrder(
   return Boolean(
     record &&
     record.status === "in_progress" &&
+    record.userId === order.userId &&
+    order.idempotencyRecordId &&
+    record.recordId.toLowerCase() === order.idempotencyRecordId.toString().toLowerCase(),
+  );
+}
+
+function completedIdempotencyRecordMatchesOrder(
+  record: OrderIdempotencyRecord | null,
+  order: OrderDocument,
+): record is OrderIdempotencyRecord {
+  return Boolean(
+    record &&
+    record.status === "completed" &&
+    record.resultReference === order._id.toString() &&
     record.userId === order.userId &&
     order.idempotencyRecordId &&
     record.recordId.toLowerCase() === order.idempotencyRecordId.toString().toLowerCase(),
@@ -395,6 +423,7 @@ export function createOrderLifecycleService(dependencies: OrderLifecycleDependen
       execution,
       executedAt,
       session,
+      "MARKET",
     );
     if (!updated) return { kind: "concurrent_update" };
 
@@ -421,6 +450,129 @@ export function createOrderLifecycleService(dependencies: OrderLifecycleDependen
       quantity: trade.quantity,
       eventType: "ORDER_FILLED",
       occurredAt: executedAt,
+      sourceId: trade._id.toString(),
+    }), session);
+    return {
+      kind: "filled",
+      orderId: input.orderId,
+      tradeId: trade._id.toString(),
+      filledQuantity: order.quantity,
+      execution,
+    };
+  }
+
+  async function fillPendingConditionalOrderInTransaction(input: {
+    orderId: unknown;
+    orderType: unknown;
+    event: unknown;
+    executedAt: unknown;
+  }, session: ClientSession): Promise<OrderLifecycleExecutionResult> {
+    if (!isActiveTransactionSession(session)) return { kind: "transaction_required" };
+    if (!indexesReady) return { kind: "persistence_failure" };
+    const validatedEvent = validateMarketDataPriceEvent(input.event);
+    if (typeof input.orderId !== "string" || !OBJECT_ID_PATTERN.test(input.orderId) ||
+      (input.orderType !== "LIMIT" && input.orderType !== "STOP_LOSS") ||
+      !validatedEvent.success || validatedEvent.event.dataMode !== "realtime" ||
+      !isValidDate(input.executedAt) ||
+      validatedEvent.event.receivedAt.getTime() > input.executedAt.getTime()) {
+      return { kind: "invalid_execution_evidence" };
+    }
+    const event = validatedEvent.event;
+
+    const orderForIdentity = await dependencies.findOrderById(input.orderId, session);
+    if (!orderForIdentity) return { kind: "order_not_found" };
+    const order = await dependencies.findOrder(input.orderId, orderForIdentity.userId, session);
+    if (!order) return { kind: "order_not_found" };
+    if (order.status !== "PENDING" || order.filledQuantity !== 0 || order.orderType !== input.orderType) {
+      return { kind: "order_not_pending" };
+    }
+    const pricePaise = event.pricePaise;
+    const limitEligible = order.orderType === "LIMIT" && order.limitPricePaise !== undefined &&
+      (order.side === "BUY" ? pricePaise <= order.limitPricePaise : pricePaise >= order.limitPricePaise);
+    const stopLossEligible = order.orderType === "STOP_LOSS" && order.side === "SELL" &&
+      order.stopPricePaise !== undefined && pricePaise <= order.stopPricePaise;
+    if (order.bracketRole !== undefined || order.bracketId !== undefined || order.bracketActive !== undefined ||
+      order.bracketTakeProfitOrderId !== undefined || order.bracketStopLossOrderId !== undefined ||
+      order.bracketParentOrderId !== undefined || order.bracketOcoPeerOrderId !== undefined ||
+      order.exchange !== event.instrument.exchange || order.symbol !== event.instrument.symbol ||
+      (!limitEligible && !stopLossEligible) ||
+      (order.expiresAt !== undefined && order.expiresAt.getTime() <= input.executedAt.getTime())) {
+      return { kind: "request_mismatch" };
+    }
+
+    const idempotencyRecord = order.idempotencyRecordId
+      ? await dependencies.idempotency.findByRecordId(order.idempotencyRecordId.toString(), session)
+      : null;
+    if (!completedIdempotencyRecordMatchesOrder(idempotencyRecord, order)) return { kind: "claim_not_available" };
+    const transition = validateOrderTransition({
+      currentStatus: order.status,
+      nextStatus: "FILLED",
+      orderedQuantity: order.quantity,
+      currentFilledQuantity: order.filledQuantity,
+      nextFilledQuantity: order.quantity,
+    });
+    if (!transition.success) return { kind: "order_not_pending" };
+
+    const execution: NonNullable<OrderDocument["execution"]> = {
+      executionPricePaise: pricePaise,
+      currency: "INR",
+      providerId: event.providerId,
+      providerAt: event.providerAt,
+      quoteFetchedAt: event.receivedAt,
+      dataMode: "realtime",
+      executedAt: input.executedAt,
+    };
+    const grossValue = calculateGrossExecutionValuePaise(order.quantity, execution.executionPricePaise);
+    if (!grossValue.success) return { kind: "invalid_execution_evidence" };
+    const tradeFields: NewTradeFields = {
+      userId: order.userId,
+      orderId: order._id,
+      fillSequence: INITIAL_FULL_FILL_SEQUENCE,
+      exchange: order.exchange,
+      symbol: order.symbol,
+      side: order.side,
+      quantity: order.quantity,
+      executionPricePaise: execution.executionPricePaise,
+      grossValuePaise: grossValue.grossValuePaise,
+      currency: "INR",
+      providerId: execution.providerId,
+      providerAt: execution.providerAt,
+      quoteFetchedAt: execution.quoteFetchedAt,
+      dataMode: "realtime",
+      executedAt: execution.executedAt,
+    };
+    const matchesOrder = validateTradeMatchesOrder(order, tradeFields);
+    const aggregateFill = validateAggregateFillState({
+      orderedQuantity: order.quantity,
+      aggregateFilledQuantity: tradeFields.quantity,
+      recordedFilledQuantity: order.quantity,
+      status: "FILLED",
+    });
+    if (!matchesOrder.success || !aggregateFill.success || tradeFields.quantity !== order.quantity) {
+      return { kind: "invalid_order_trade_consistency" };
+    }
+
+    const updated = await dependencies.transitionPendingToFilled(
+      input.orderId,
+      order.userId,
+      order.quantity,
+      execution,
+      execution.executedAt,
+      session,
+      order.orderType,
+    );
+    if (!updated) return { kind: "concurrent_update" };
+    const trade = await dependencies.createTrade(tradeFields, session);
+    await dependencies.persistNotification?.(createOrderNotificationEvent({
+      userId: order.userId,
+      orderId: order._id.toString(),
+      exchange: order.exchange,
+      symbol: order.symbol,
+      side: order.side,
+      orderType: order.orderType,
+      quantity: trade.quantity,
+      eventType: "ORDER_FILLED",
+      occurredAt: execution.executedAt,
       sourceId: trade._id.toString(),
     }), session);
     return {
@@ -527,6 +679,58 @@ export function createOrderLifecycleService(dependencies: OrderLifecycleDependen
     }, session);
   }
 
+  async function markConditionalOrderForReconciliationInTransaction(
+    orderId: unknown,
+    session: ClientSession,
+  ): Promise<OrderLifecycleResult> {
+    if (!isActiveTransactionSession(session)) return { kind: "transaction_required" };
+    if (!indexesReady) return { kind: "persistence_failure" };
+    if (typeof orderId !== "string" || !OBJECT_ID_PATTERN.test(orderId)) return { kind: "invalid_input" };
+
+    const order = await dependencies.findOrderById(orderId, session);
+    if (!order) return { kind: "order_not_found" };
+    if (order.status === "RECONCILIATION_REQUIRED") {
+      return { kind: "already_reconciliation_required", orderId };
+    }
+    if (
+      order.status !== "PENDING" || order.filledQuantity !== 0 ||
+      (order.orderType !== "LIMIT" && order.orderType !== "STOP_LOSS") ||
+      order.bracketRole !== undefined || order.bracketId !== undefined ||
+      order.bracketActive !== undefined || order.bracketParentOrderId !== undefined ||
+      order.bracketOcoPeerOrderId !== undefined ||
+      order.bracketTakeProfitOrderId !== undefined || order.bracketStopLossOrderId !== undefined
+    ) return { kind: "order_not_pending" };
+
+    const transition = validateOrderTransition({
+      currentStatus: order.status,
+      nextStatus: "RECONCILIATION_REQUIRED",
+      orderedQuantity: order.quantity,
+      currentFilledQuantity: order.filledQuantity,
+      nextFilledQuantity: 0,
+    });
+    if (!transition.success) return { kind: "order_not_pending" };
+    const requiredAt = dependencies.now();
+    if (!isValidDate(requiredAt)) return { kind: "persistence_failure" };
+    const updated = await dependencies.transitionPendingToReconciliationRequired(
+      orderId,
+      order.userId,
+      requiredAt,
+      session,
+    );
+    return updated ? { kind: "reconciliation_required", orderId } : { kind: "concurrent_update" };
+  }
+
+  async function markConditionalOrderForReconciliation(orderId: unknown): Promise<OrderLifecycleResult> {
+    try {
+      await prepareIndexes();
+      return await dependencies.withTransaction((session) =>
+        markConditionalOrderForReconciliationInTransaction(orderId, session),
+      );
+    } catch (error) {
+      return transactionResult(error);
+    }
+  }
+
   async function rejectPendingOrder(input: {
     userId: unknown;
     orderId: unknown;
@@ -555,8 +759,11 @@ export function createOrderLifecycleService(dependencies: OrderLifecycleDependen
     rejectPendingOrder,
     rejectPendingOrderInTransaction,
     rejectClaimedOrderInTransaction,
+    markConditionalOrderForReconciliation,
+    markConditionalOrderForReconciliationInTransaction,
   });
   registerOrderLifecycleFillOperation(service, fillPendingOrderInTransaction);
+  registerOrderLifecycleConditionalFillOperation(service, fillPendingConditionalOrderInTransaction);
   return service;
 }
 
@@ -576,11 +783,25 @@ export const orderLifecycle = createOrderLifecycleService({
     Order.findOne({ userId, idempotencyRecordId: new Types.ObjectId(idempotencyRecordId) })
       .session(session)
       .exec(),
+  findOrderById: (orderId, session) => Order.findById(orderId).session(session).exec(),
   findOrder: (orderId, userId, session) =>
     Order.findOne({ _id: new Types.ObjectId(orderId), userId }).session(session).exec(),
-  transitionPendingToFilled: async (orderId, userId, quantity, execution, completedAt, session) => {
+  transitionPendingToFilled: async (orderId, userId, quantity, execution, completedAt, session, orderType = "MARKET") => {
     const result = await Order.updateOne(
-      { _id: new Types.ObjectId(orderId), userId, status: "PENDING", filledQuantity: 0 },
+      {
+        _id: new Types.ObjectId(orderId),
+        userId,
+        orderType,
+        bracketRole: { $exists: false },
+        bracketId: { $exists: false },
+        bracketTakeProfitOrderId: { $exists: false },
+        bracketStopLossOrderId: { $exists: false },
+        bracketParentOrderId: { $exists: false },
+        bracketOcoPeerOrderId: { $exists: false },
+        bracketActive: { $exists: false },
+        status: "PENDING",
+        filledQuantity: 0,
+      },
       { $set: { status: "FILLED", filledQuantity: quantity, execution, completedAt } },
       { session, runValidators: true },
     ).exec();
@@ -590,6 +811,27 @@ export const orderLifecycle = createOrderLifecycleService({
     const result = await Order.updateOne(
       { _id: new Types.ObjectId(orderId), userId, status: "PENDING", filledQuantity: 0 },
       { $set: { status: "REJECTED", rejectionCode, rejectedAt } },
+      { session, runValidators: true },
+    ).exec();
+    return result.modifiedCount === 1;
+  },
+  transitionPendingToReconciliationRequired: async (orderId, userId, requiredAt, session) => {
+    const result = await Order.updateOne(
+      {
+        _id: new Types.ObjectId(orderId),
+        userId,
+        orderType: { $in: ["LIMIT", "STOP_LOSS"] },
+        bracketRole: { $exists: false },
+        bracketId: { $exists: false },
+        bracketTakeProfitOrderId: { $exists: false },
+        bracketStopLossOrderId: { $exists: false },
+        bracketParentOrderId: { $exists: false },
+        bracketOcoPeerOrderId: { $exists: false },
+        bracketActive: { $exists: false },
+        status: "PENDING",
+        filledQuantity: 0,
+      },
+      { $set: { status: "RECONCILIATION_REQUIRED", reconciliationRequiredAt: requiredAt } },
       { session, runValidators: true },
     ).exec();
     return result.modifiedCount === 1;

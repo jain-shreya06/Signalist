@@ -3,7 +3,9 @@ import test from "node:test";
 import type { ClientSession } from "mongoose";
 import {
   createMongoTransactionBoundary,
+  assertMongoTransactionSupport,
   MongoTransactionError,
+  registerAfterMongoCommit,
   type MongoTransactionTopology,
 } from "../server/src/services/mongo-transaction.service.ts";
 
@@ -45,6 +47,9 @@ function fakeSession(
 ) {
   const calls = { transaction: 0, ended: 0 };
   const session = {
+    inTransaction() {
+      return true;
+    },
     async withTransaction(callback: (session: ClientSession) => Promise<unknown>) {
       calls.transaction += 1;
       return withTransaction(callback);
@@ -115,6 +120,23 @@ test("unsupported or unknown topology fails closed before starting a session", a
     assert.equal(fixture.sessionsStarted, 0);
     assert.equal(operationCalls, 0);
   }
+});
+
+test("startup transaction preflight rejects unsupported topology without opening a session", async () => {
+  let sessionsStarted = 0;
+  await assertTransactionCode(
+    assertMongoTransactionSupport({
+      transactionsExplicitlyEnabled: () => true,
+      isConnected: () => true,
+      inspectTopology: async () => ({ ...REPLICA_SET_TOPOLOGY, kind: "standalone" }),
+      startSession: async () => {
+        sessionsStarted += 1;
+        throw new Error("session should not be opened");
+      },
+    }),
+    "transaction_unsupported",
+  );
+  assert.equal(sessionsStarted, 0);
 });
 
 test("sharded transaction topology uses its higher minimum wire version", async () => {
@@ -202,4 +224,73 @@ test("transaction failure never falls back to running the callback outside withT
     return "unsafe";
   }), "transaction_unavailable");
   assert.equal(calls, 0);
+});
+
+test("after-commit handlers run only after a successful transaction and session cleanup", async () => {
+  let transactionResolved = false;
+  let sessionEnded = false;
+  let published = 0;
+  let rawSession: Record<string, unknown>;
+  rawSession = {
+    inTransaction: () => true,
+    async withTransaction(callback: (session: ClientSession) => Promise<unknown>) {
+      const result = await callback(rawSession as unknown as ClientSession);
+      transactionResolved = true;
+      return result;
+    },
+    async endSession() {
+      sessionEnded = true;
+    },
+  };
+  const { boundary } = createBoundary(rawSession);
+
+  const result = await boundary(async (session) => {
+    registerAfterMongoCommit(session, "user-a:source-a", () => {
+      assert.equal(transactionResolved, true);
+      assert.equal(sessionEnded, true);
+      published += 1;
+    });
+    return "committed";
+  });
+
+  assert.equal(result, "committed");
+  assert.equal(published, 1);
+});
+
+test("after-commit handlers are discarded on commit failure and replaced on callback retry", async () => {
+  const commitError = new Error("private commit failure");
+  let failedPublication = 0;
+  let failedSession: Record<string, unknown>;
+  failedSession = {
+    inTransaction: () => true,
+    async withTransaction(callback: (session: ClientSession) => Promise<unknown>) {
+      await callback(failedSession as unknown as ClientSession);
+      throw commitError;
+    },
+    async endSession() {},
+  };
+  const failedBoundary = createBoundary(failedSession).boundary;
+  await assertTransactionCode(failedBoundary(async (session) => {
+    registerAfterMongoCommit(session, "user-a:source-a", () => { failedPublication += 1; });
+  }), "transaction_commit_failed");
+  assert.equal(failedPublication, 0);
+
+  let attempts = 0;
+  let successfulPublications = 0;
+  let retrySession: Record<string, unknown>;
+  retrySession = {
+    inTransaction: () => true,
+    async withTransaction(callback: (session: ClientSession) => Promise<unknown>) {
+      await callback(retrySession as unknown as ClientSession);
+      return callback(retrySession as unknown as ClientSession);
+    },
+    async endSession() {},
+  };
+  const retryBoundary = createBoundary(retrySession).boundary;
+  await retryBoundary(async (session) => {
+    attempts += 1;
+    registerAfterMongoCommit(session, "user-a:source-a", () => { successfulPublications += 1; });
+  });
+  assert.equal(attempts, 2);
+  assert.equal(successfulPublications, 1);
 });

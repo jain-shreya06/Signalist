@@ -34,6 +34,7 @@ const ORDER = {
   completedAt: null,
   cancelledAt: null,
   expiredAt: null,
+  reconciliationRequiredAt: null,
   rejectedAt: null,
   createdAt: "2026-03-01T10:00:00.000Z",
   updatedAt: "2026-03-01T10:00:00.000Z",

@@ -35,6 +35,14 @@ export type PriceAlertPersistence = Readonly<{
   createForUser: (input: NewPriceAlert) => Promise<Readonly<{ kind: "created" | "replayed" | "idempotency_conflict"; alert?: PriceAlert }>>;
   listForUser: (userId: string, query: PriceAlertListQuery) => Promise<PriceAlertPage>;
   findForUser: (userId: string, alertId: string) => Promise<PriceAlert | null>;
+  findById: (alertId: string) => Promise<PriceAlert | null>;
+  findActiveForInstrument: (
+    exchange: "NSE" | "BSE",
+    symbol: string,
+    limit: number,
+    session?: ClientSession,
+    afterId?: string | null,
+  ) => Promise<readonly PriceAlert[]>;
   updateForUser: (userId: string, alertId: string, configuration: PriceAlertConfiguration, now: Date) => Promise<PriceAlert | null>;
   transitionForUser: (
     userId: string,
@@ -176,6 +184,26 @@ export function createMongoosePriceAlertPersistence(
     async findForUser(userId, alertId) {
       const alert = await model.findOne({ _id: objectId(alertId), userId }).lean().exec();
       return alert ? toPriceAlert(alert as unknown as PriceAlertDocumentLike) : null;
+    },
+    async findById(alertId) {
+      if (!/^[a-f\d]{24}$/i.test(alertId)) return null;
+      const alert = await model.findById(objectId(alertId)).lean().exec();
+      return alert ? toPriceAlert(alert as unknown as PriceAlertDocumentLike) : null;
+    },
+    async findActiveForInstrument(exchange, symbol, limit, session, afterId) {
+      if (!Number.isSafeInteger(limit) || limit < 1) return [];
+      const filter = {
+        exchange,
+        symbol,
+        status: "ACTIVE",
+        ...(afterId ? { _id: { $gt: objectId(afterId) } } : {}),
+      };
+      let query = model.find(filter)
+        .sort({ _id: 1 })
+        .limit(limit);
+      if (session) query = query.session(session);
+      const alerts = await query.lean().exec();
+      return alerts.map((alert) => toPriceAlert(alert as unknown as PriceAlertDocumentLike));
     },
     async updateForUser(userId, alertId, configuration, now) {
       const alert = await model.findOneAndUpdate(

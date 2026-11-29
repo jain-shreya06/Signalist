@@ -80,8 +80,8 @@ function createRouteFixture() {
   let session: { user: { id: string } } | null = { user: { id: "authenticated-user" } };
   let cancelSucceeds = false;
   let includeStopLoss = false;
-  const calls: { create: unknown[]; createStopLoss: unknown[]; createBracket: unknown[]; list: unknown[]; get: unknown[]; getBracket: unknown[]; cancel: unknown[] } = {
-    create: [], createStopLoss: [], createBracket: [], list: [], get: [], getBracket: [], cancel: [],
+  const calls: { create: unknown[]; createStopLoss: unknown[]; createBracket: unknown[]; list: unknown[]; get: unknown[]; getBracket: unknown[]; cancel: unknown[]; monitoring: unknown[] } = {
+    create: [], createStopLoss: [], createBracket: [], list: [], get: [], getBracket: [], cancel: [], monitoring: [],
   };
   const limitOrderService: LimitOrderService = {
     async create(input) {
@@ -121,6 +121,10 @@ function createRouteFixture() {
   const app = createApp({
     getOrderSession: async () => session,
     limitOrderService,
+    getConditionalOrderMonitoringStatus: async (instrument) => {
+      calls.monitoring.push(instrument);
+      return "not_currently_subscribed";
+    },
   });
   return {
     app,
@@ -258,7 +262,10 @@ test("limit-order create and list return sanitized data scoped to authenticated 
     const listed = await fetch(`${baseUrl}/api/orders`);
     assert.equal(listed.status, 200);
     assert.deepEqual(fixture.calls.list, ["authenticated-user"]);
-    assert.deepEqual((await listed.json() as { orders: unknown[] }).orders.length, 1);
+    const listedOrders = (await listed.json() as { orders: Array<Record<string, unknown>> }).orders;
+    assert.equal(listedOrders.length, 1);
+    assert.equal(listedOrders[0]?.conditionalMonitoringStatus, "not_currently_subscribed");
+    assert.deepEqual(fixture.calls.monitoring, [{ exchange: "NSE", symbol: "RELIANCE" }]);
   });
 });
 

@@ -68,6 +68,9 @@ type LimitOrderDependencies = Readonly<{
   markRejected: (claim: IdempotencyClaim, code: string, session: ClientSession) => Promise<IdempotencyFinalizationResult>;
   createOrder: (fields: NewLimitOrderFields, session: ClientSession) => Promise<OrderDocument>;
   findOrder: (orderId: string, userId: string, session?: ClientSession) => Promise<OrderDocument | null>;
+  findOrderById?: (orderId: string) => Promise<OrderDocument | null>;
+  prepareBackgroundQueue?: () => Promise<void>;
+  enqueueOrderExpiryInTransaction?: (orderId: string, scheduledAt: Date, session: ClientSession) => Promise<void>;
   findOrderForIdempotency: (userId: string, recordId: string, session: ClientSession) => Promise<OrderDocument | null>;
   listOrders: (userId: string) => Promise<OrderDocument[]>;
   findExpiredOrders: (userId: string, now: Date, query?: ExpiryQuery, session?: ClientSession) => Promise<OrderDocument[]>;
@@ -112,6 +115,7 @@ export type LimitOrderService = Readonly<{
   getBracket: (userId: unknown, bracketId: unknown) => Promise<{ kind: "bracket_found"; bracket: BracketOrderGroup } | LimitOrderOperationResult>;
   cancel: (userId: unknown, orderId: unknown) => Promise<LimitOrderOperationResult>;
   refreshExpiredOrders: (userId: unknown) => Promise<{ kind: "processed" } | LimitOrderOperationResult>;
+  processExpiryJob: (orderId: unknown) => Promise<{ kind: "processed" } | LimitOrderOperationResult>;
   expirePendingOrdersInTransaction: (userId: string, session: ClientSession) => Promise<void>;
 }>;
 
@@ -160,6 +164,7 @@ export function createLimitOrderService(dependencies: LimitOrderDependencies): L
       dependencies.ensureIdempotencyIndexes(),
       dependencies.prepareReservations(),
       dependencies.ensureNotificationIndexes?.(),
+      dependencies.prepareBackgroundQueue?.(),
     ]).then(() => undefined).catch((error: unknown) => {
       preparation = null;
       throw error;
@@ -245,6 +250,22 @@ export function createLimitOrderService(dependencies: LimitOrderDependencies): L
     try {
       await prepare();
       await processExpired(userId);
+      return { kind: "processed" };
+    } catch (error) {
+      return transactionFailure(error);
+    }
+  }
+
+  async function processExpiryJob(orderId: unknown): Promise<{ kind: "processed" } | LimitOrderOperationResult> {
+    if (!isValidObjectId(orderId) || !dependencies.findOrderById) return { kind: "invalid_request" };
+    try {
+      await prepare();
+      const order = await dependencies.findOrderById(orderId);
+      if (!order || order.status !== "PENDING" || (order.orderType !== "LIMIT" && order.orderType !== "STOP_LOSS") ||
+        !order.expiresAt || order.expiresAt.getTime() > dependencies.now().getTime()) {
+        return { kind: "processed" };
+      }
+      await processExpired(order.userId, { orderId });
       return { kind: "processed" };
     } catch (error) {
       return transactionFailure(error);
@@ -366,6 +387,9 @@ export function createLimitOrderService(dependencies: LimitOrderDependencies): L
           idempotencyRecordId: claim.recordId,
           ...(request.expiresAt === undefined ? {} : { expiresAt: request.expiresAt }),
         }, session);
+        if (request.expiresAt) {
+          await dependencies.enqueueOrderExpiryInTransaction?.(order._id.toString(), request.expiresAt, session);
+        }
         await persistOrderNotification(order, "ORDER_PLACED", order.createdAt, session);
         const finalized = await dependencies.markCompleted(claim, order._id.toString(), session);
         if (finalized.kind !== "finalized") throw new LimitOrderAbort({ kind: "unavailable" });
@@ -533,6 +557,9 @@ export function createLimitOrderService(dependencies: LimitOrderDependencies): L
           bracketStopLossOrderId: stopLossId,
           ...(request.expiresAt === undefined ? {} : { expiresAt: request.expiresAt }),
         }, session);
+        if (request.expiresAt) {
+          await dependencies.enqueueOrderExpiryInTransaction?.(entryOrder._id.toString(), request.expiresAt, session);
+        }
         const takeProfitOrder = await dependencies.createOrder({
           ...commonFields,
           _id: takeProfitId,
@@ -688,6 +715,7 @@ export function createLimitOrderService(dependencies: LimitOrderDependencies): L
     getBracket,
     cancel,
     refreshExpiredOrders,
+    processExpiryJob,
     expirePendingOrdersInTransaction: async (userId: string, session: ClientSession) => {
       if (!isValidUserId(userId)) throw new Error("An authenticated owner is required to expire orders.");
       await expirePendingOrdersInTransaction(userId, session);

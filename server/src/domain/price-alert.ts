@@ -7,7 +7,7 @@ import {
   validateInstrumentIdentity,
   validateQuote,
 } from "./market-data/market-data.validation.js";
-import type { AvailableQuote, InstrumentIdentity } from "./market-data/market-data.types.js";
+import type { AvailableQuote, InstrumentIdentity, MarketDataPriceEvent } from "./market-data/market-data.types.js";
 
 export const PRICE_ALERT_STATUSES = ["ACTIVE", "TRIGGERED", "DISABLED", "CANCELLED"] as const;
 export type PriceAlertStatus = (typeof PRICE_ALERT_STATUSES)[number];
@@ -195,7 +195,7 @@ export type PriceAlertEvaluation =
   | Readonly<{ kind: "condition_not_met" }>
   | Readonly<{ kind: "condition_met"; observedPricePaise: number; observedAt: Date }>;
 
-/** Pure, future-facing evaluation boundary. It is intentionally not wired to market-data requests or events. */
+/** Evaluates a validated normalized quote without changing alert persistence. */
 export function evaluatePriceAlert(
   alert: PriceAlert,
   observation: unknown,
@@ -225,5 +225,36 @@ export function evaluatePriceAlert(
     : quote.lastTradedPricePaise <= alert.thresholdPaise;
   return conditionMet
     ? { kind: "condition_met", observedPricePaise: quote.lastTradedPricePaise, observedAt: quote.providerAt }
+    : { kind: "condition_not_met" };
+}
+
+export function evaluatePriceAlertEvent(
+  alert: PriceAlert,
+  value: unknown,
+  evaluatedAt: Date,
+): PriceAlertEvaluation {
+  if (alert.status !== "ACTIVE") return { kind: "not_eligible" };
+  const validated = validateMarketDataPriceEvent(value);
+  if (!validated.success) return { kind: "invalid_observation" };
+  const event: MarketDataPriceEvent = validated.event;
+  if (event.instrument.exchange !== alert.instrument.exchange || event.instrument.symbol !== alert.instrument.symbol) {
+    return { kind: "instrument_mismatch" };
+  }
+  if (event.dataMode !== "realtime") return { kind: "not_eligible" };
+  if (event.providerAt.getTime() < alert.createdAt.getTime()) return { kind: "not_eligible" };
+  if (!(evaluatedAt instanceof Date) || !Number.isFinite(evaluatedAt.getTime())) {
+    return { kind: "invalid_observation" };
+  }
+  const ageMs = evaluatedAt.getTime() - event.providerAt.getTime();
+  if (
+    event.providerAt.getTime() > evaluatedAt.getTime() ||
+    event.receivedAt.getTime() > evaluatedAt.getTime() ||
+    ageMs < 0 || ageMs > DEFAULT_MARKET_DATA_FRESHNESS_WINDOW_MS
+  ) return { kind: "stale_observation" };
+  const conditionMet = alert.condition === "ABOVE"
+    ? event.pricePaise >= alert.thresholdPaise
+    : event.pricePaise <= alert.thresholdPaise;
+  return conditionMet
+    ? { kind: "condition_met", observedPricePaise: event.pricePaise, observedAt: event.providerAt }
     : { kind: "condition_not_met" };
 }

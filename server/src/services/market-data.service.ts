@@ -13,6 +13,7 @@ import type {
   HistoricalInterval,
   InstrumentIdentity,
   NormalizedQuote,
+  ProviderCapabilityDescriptor,
   QuoteStaleReason,
 } from "../domain/market-data/market-data.types.js";
 import {
@@ -74,6 +75,7 @@ export type MarketDataProviderResult<T> =
 
 export interface MarketDataProvider {
   readonly providerId?: string;
+  readonly capabilities?: ProviderCapabilityDescriptor;
   fetchQuote(
     instrument: InstrumentIdentity,
   ): Promise<MarketDataProviderResult<NormalizedQuote>>;
@@ -90,6 +92,12 @@ export interface MarketDataProvider {
     range: Readonly<{ from: number; to: number }>,
   ): Promise<MarketDataProviderResult<readonly HistoricalCandle[]>>;
 }
+
+export type CachedMarketDataQuoteSnapshot = Readonly<{
+  quote: AvailableQuote;
+  freshness: "fresh" | "stale";
+  freshUntil: Date;
+}>;
 
 const SERVICE_MESSAGES: Readonly<Record<MarketDataServiceErrorCode, string>> = {
   INVALID_INSTRUMENT: "A valid NSE or BSE instrument is required.",
@@ -255,6 +263,10 @@ export class MarketDataService {
     this.cacheProviderId = providerCacheId(provider);
   }
 
+  getProviderCapabilities(): ProviderCapabilityDescriptor | undefined {
+    return this.provider.capabilities;
+  }
+
   async fetchQuote(instrument: unknown): Promise<NormalizedQuote> {
     const identity = validateInstrumentIdentity(instrument);
     if (!identity.success) {
@@ -290,6 +302,32 @@ export class MarketDataService {
       if (this.inFlight.get(inFlightKey) === request) {
         this.inFlight.delete(inFlightKey);
       }
+    }
+  }
+
+  async getCachedQuoteSnapshot(instrument: unknown): Promise<CachedMarketDataQuoteSnapshot | undefined> {
+    const identity = validateInstrumentIdentity(instrument);
+    if (!identity.success) return undefined;
+    try {
+      const now = this.readClock();
+      const entry = await this.readCachedQuote(identity.instrument, now);
+      if (!entry || !this.isWithinMaxStaleness(entry, now)) return undefined;
+      const freshUntil = new Date(entry.quote.providerAt.getTime() + this.cacheTtlMs);
+      const freshness = entry.quote.freshness === "fresh" &&
+        now.getTime() < freshUntil.getTime() &&
+        now.getTime() - entry.quote.providerAt.getTime() <= this.cacheTtlMs
+        ? "fresh"
+        : "stale";
+      return {
+        quote: {
+          ...cloneQuote(entry.quote),
+          freshness,
+        } as AvailableQuote,
+        freshness,
+        freshUntil,
+      };
+    } catch {
+      return undefined;
     }
   }
 

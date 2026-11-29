@@ -8,9 +8,22 @@ import type { LimitOrderOperationResult, LimitOrderService } from "../services/l
 
 type VerifiedSession = Readonly<{ user: Readonly<{ id: string }> }> | null;
 
+export type ConditionalOrderMonitoringStatus =
+  | "not_applicable"
+  | "worker_disabled"
+  | "provider_unavailable"
+  | "provider_disconnected"
+  | "not_currently_subscribed"
+  | "waiting_for_fresh_quote"
+  | "fresh_data_available"
+  | "status_unavailable";
+
 type LimitOrderRouteDependencies = Readonly<{
   getSession: (request: Request) => Promise<VerifiedSession>;
   limitOrderService: LimitOrderService;
+  getConditionalOrderMonitoringStatus?: (
+    instrument: Readonly<{ exchange: string; symbol: string }>,
+  ) => Promise<ConditionalOrderMonitoringStatus>;
 }>;
 
 export type LimitOrderRouteHandlers = Readonly<{
@@ -28,7 +41,10 @@ function isValidUserId(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0 && value.length <= 255;
 }
 
-function publicOrder(order: OrderDocument) {
+function publicOrder(
+  order: OrderDocument,
+  conditionalMonitoringStatus: ConditionalOrderMonitoringStatus = "not_applicable",
+) {
   return {
     id: order._id.toString(),
     exchange: order.exchange,
@@ -50,6 +66,8 @@ function publicOrder(order: OrderDocument) {
     expiresAt: order.expiresAt?.toISOString() ?? null,
     cancelledAt: order.cancelledAt?.toISOString() ?? null,
     expiredAt: order.expiredAt?.toISOString() ?? null,
+    reconciliationRequiredAt: order.reconciliationRequiredAt?.toISOString() ?? null,
+    conditionalMonitoringStatus,
     createdAt: order.createdAt.toISOString(),
     updatedAt: order.updatedAt.toISOString(),
   };
@@ -262,7 +280,24 @@ export function createLimitOrderRouteHandlers(
     try {
       const result = await dependencies.limitOrderService.list(userId);
       if (result.kind === "listed") {
-        response.status(200).json({ orders: result.orders.map(publicOrder) });
+        const orders = await Promise.all(result.orders.map(async (order) => {
+          if (
+            order.status !== "PENDING" ||
+            (order.orderType !== "LIMIT" && order.orderType !== "STOP_LOSS") ||
+            order.bracketRole !== undefined
+          ) return publicOrder(order);
+          let monitoringStatus: ConditionalOrderMonitoringStatus = "status_unavailable";
+          try {
+            monitoringStatus = await dependencies.getConditionalOrderMonitoringStatus?.({
+              exchange: order.exchange,
+              symbol: order.symbol,
+            }) ?? "status_unavailable";
+          } catch {
+            monitoringStatus = "status_unavailable";
+          }
+          return publicOrder(order, monitoringStatus);
+        }));
+        response.status(200).json({ orders });
         return;
       }
       sendUnavailable(response, result);

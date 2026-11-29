@@ -54,6 +54,7 @@ type PositionPersistenceDependencies = Readonly<{
   ensureIndexes: () => Promise<void>;
   findOne: (identity: PositionIdentity, session: ClientSession) => Promise<PositionDocument | null>;
   findForUser: (userId: string, session: ClientSession) => Promise<PositionDocument[]>;
+  findForUserReadOnly: (userId: string) => Promise<PositionDocument[]>;
   create: (
     identity: PositionIdentity,
     state: PositionState,
@@ -153,6 +154,18 @@ export function createPositionPersistenceService(
     try {
       return await dependencies.findForUser(userId, session);
     } catch {
+      throw new PositionPersistenceError("persistence_failure");
+    }
+  }
+
+  async function listForUserReadOnly(userId: unknown): Promise<PositionDocument[]> {
+    if (!isNonBlankString(userId) || userId.length > 255) {
+      throw new PositionPersistenceError("persistence_failure");
+    }
+    try {
+      return await dependencies.findForUserReadOnly(userId);
+    } catch (error) {
+      if (error instanceof PositionPersistenceError) throw error;
       throw new PositionPersistenceError("persistence_failure");
     }
   }
@@ -333,14 +346,64 @@ export function createPositionPersistenceService(
     }
   }
 
+  async function consumeReservedShares(
+    input: { userId: unknown; exchange: unknown; symbol: unknown; quantity: unknown },
+    session: ClientSession,
+  ): Promise<PositionMutationResult> {
+    requireSession(session);
+    const identity = normalizedIdentity(input);
+    if (!identity) return { kind: "invalid_identity" };
+    if (!isPositiveSafeInteger(input.quantity)) return { kind: "invalid_quantity_or_price" };
+    try {
+      const current = await dependencies.findOne(identity, session);
+      if (!current) return { kind: "position_not_found" };
+      const reservedQuantity = reservedQuantityOf(current);
+      if (reservedQuantity === null || reservedQuantity < input.quantity || input.quantity > current.quantity) {
+        return { kind: "invalid_position_state" };
+      }
+      const calculation = calculateSellCostBasis({
+        currentQuantity: current.quantity,
+        currentCostBasisPaise: current.costBasisPaise,
+        soldQuantity: input.quantity,
+      });
+      if (!calculation.success) return { kind: "invalid_position_state" };
+      const expected: PositionUpdateExpectation = {
+        quantity: current.quantity,
+        costBasisPaise: current.costBasisPaise,
+        reservedQuantity,
+        minimumQuantity: input.quantity,
+      };
+      const nextReservedQuantity = reservedQuantity - input.quantity;
+      if (calculation.positionMustBeDeleted) {
+        if (nextReservedQuantity !== 0) return { kind: "invalid_position_state" };
+        const deleted = await dependencies.deleteIfUnchanged(identity, expected, session);
+        return deleted ? { kind: "deleted" } : { kind: "concurrent_update" };
+      }
+      const next = {
+        quantity: calculation.remainingQuantity,
+        costBasisPaise: calculation.remainingCostBasisPaise,
+        reservedQuantity: nextReservedQuantity,
+      };
+      const updated = await dependencies.compareAndSet(identity, expected, next, session);
+      return updated
+        ? { kind: "updated", position: { quantity: next.quantity, costBasisPaise: next.costBasisPaise } }
+        : { kind: "concurrent_update" };
+    } catch (error) {
+      if (error instanceof PositionPersistenceError) throw error;
+      throw new PositionPersistenceError("persistence_failure");
+    }
+  }
+
   return Object.freeze({
     prepare,
     findByIdentity,
     findForUser,
+    listForUserReadOnly,
     addPositionForPurchase,
     removePositionForSale,
     reserveShares,
     releaseReservedShares,
+    consumeReservedShares,
   });
 }
 
@@ -350,6 +413,8 @@ export const positionPersistence = createPositionPersistenceService({
     Position.findOne(identity).session(session).exec(),
   findForUser: (userId, session) =>
     Position.find({ userId }).sort({ exchange: 1, symbol: 1 }).session(session).exec(),
+  findForUserReadOnly: (userId) =>
+    Position.find({ userId }).sort({ exchange: 1, symbol: 1 }).exec(),
   create: async (identity, state, session) => {
     await Position.create([{ ...identity, ...state }], { session });
   },

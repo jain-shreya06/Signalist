@@ -2,6 +2,7 @@ import { betterAuth } from "better-auth";
 import { mongodbAdapter } from "better-auth/adapters/mongodb";
 import mongoose from "mongoose";
 import { isDatabaseConnected } from "./database.js";
+import { getTrustedFrontendOrigins } from "./config/trusted-origins.js";
 
 async function createAuth() {
   const secret = process.env.BETTER_AUTH_SECRET;
@@ -13,10 +14,7 @@ async function createAuth() {
   const db = mongoose.connection.db;
   if (!isDatabaseConnected() || !db) throw new Error("MongoDB connection is unavailable.");
 
-  const trustedOrigins = [new URL(baseURL).origin];
-  if (process.env.NODE_ENV !== "production") {
-    trustedOrigins.push("http://127.0.0.1:5173");
-  }
+  const trustedOrigins = getTrustedFrontendOrigins();
 
   return betterAuth({
     database: mongodbAdapter(db as unknown as Parameters<typeof mongodbAdapter>[0]),

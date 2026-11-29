@@ -1,0 +1,41 @@
+# Day 2, Task 6 — Live Watchlist Updates
+
+## Architecture reused
+
+Task 6 extends the persisted watchlist service from Task 5, Task 3's normalized streaming pipeline and quote cache, and Task 4's authenticated Socket.IO server and shared React `RealtimeProvider`. It adds no second watchlist model, cache, event publisher, provider connection, or polling loop.
+
+The flow is: authenticated HTTP watchlist state → exchange-aware identities → owner-authorized socket subscriptions → Task 3 stream/cache/publisher → Task 4 Socket.IO → transient React row state. MongoDB remains authoritative for watchlists; quote observations are never persisted as watchlist or financial data.
+
+## Ownership and subscription lifecycle
+
+`WatchlistService.listInstrumentIdentities(userId)` reads all persisted watchlists through the existing owner-scoped repository and deduplicates exact `(exchange, canonical symbol)` pairs. The socket derives `userId` only from the verified Better Auth session. Each subscription payload is strictly shape-checked, validated with the existing market-data identity validator, and rejected unless the identity is present in that user's persisted watchlists. Client user IDs and arbitrary room joins are not accepted.
+
+The existing socket service enforces its per-socket and per-user limits and reference-counts each exchange-aware instrument across authenticated sockets. Task 3's provider subscription is started only for the first active socket and stopped after the last socket releases it. Removing/deleting watchlist items emits a small owner-scoped change signal through the existing in-memory publisher. While the server reloads authoritative membership, it suppresses that user's market-data delivery, releases subscriptions no longer present in any of their watchlists, and then notifies the user's tabs. Other users and tabs retain shared upstream subscriptions. Reordering or renaming does not change identities, but still prompts persisted state reconciliation.
+
+The browser subscribes only to instruments in the currently selected watchlist. Switching lists, removing instruments, deleting a list, unmounting the page, logout, session invalidation, and socket disconnection release local/server subscriptions through the existing provider lifecycle. Reconnect restores only the existing client subscriptions and re-reads watchlists through the authenticated HTTP API. The server does not trust the client-side selection as authorization.
+
+## Snapshot, event, and freshness behavior
+
+An initial snapshot reads both the existing Task 3 normalized price-event cache and the active `MarketDataService` provider-scoped normalized quote cache; it selects the later provider observation (using retrieval time to break ties). Each candidate is exchange/symbol validated and carries its original provider observation time, retrieval time (`receivedAt`/`fetchedAt`), provider identity, freshness, and source-derived `freshUntil`. A quote-cache fallback is read-only and never calls the provider; every cached result is explicitly tagged as a `snapshot`, not a live `update`. The freshness boundary is based on provider observation time and the existing cache TTL. An observation outside the cache's bounded stale window, a cache miss, or an invalid candidate produces no price. A cached snapshot may still be delivered when a new upstream subscription cannot be established, but the acknowledgement continues to report that live subscription as unavailable/unsupported.
+
+Accepted Task 3 events have already passed canonical identity, numeric price, timestamp, deduplication, and ordering checks and have entered the existing publisher only after the cache update attempt. Socket.IO revalidates the normalized event and delivers it only to active authorized subscribers for the exact exchange/symbol. Event envelopes contain normalized INR paise, provider/source timestamps, receipt time, provider ID, data mode, and freshness metadata—never raw provider messages, credentials, or user watchlist documents. The client also rejects mismatched identities and older observations before updating only that row. No price event mutates orders, holdings, cash, reservations, notifications, or other financial records.
+
+The stream event contract has only last price, source/receipt times, identity, provider and data mode. The watchlist does not invent previous close, OHLC, percentage change, volume, or company metadata. These fields are not shown unless a future validated contract supplies them.
+
+## Frontend states and resynchronization
+
+The existing watchlist page and API remain in use. The page maintains per-row transient quote state while preserving the persisted instrument order and all existing add/remove/reorder/list controls. It displays the exchange and symbol, last price in INR, provider, observation time, receipt time, and whether the quote is live, a fresh snapshot, delayed, or stale. “Live” requires a fresh realtime `update` received during the current Socket.IO and provider-connected epoch; connecting or reconnecting alone never promotes a previous update to live. A snapshot is never described as continuous live data, and a prior valid price is retained as non-live until it ages to stale or is superseded. Each row ages independently at its source-derived `freshUntil` boundary.
+
+Transport state and market-data state are displayed separately. The UI distinguishes connecting, connected, reconnecting, disconnected, authentication rejection/unavailability, quote loading, unavailable quote, stale quote, unsupported/unverified mapping, and subscription-limit states. A connected socket without a valid quote is still displayed as connected with unavailable data; a valid recent cached snapshot is not labeled live when transport or ingestion is disconnected. A connection epoch changes when transport disconnects/reconnects or ingestion leaves/enters its connected state, so an old update cannot become live again without a new event in the current epoch. The page schedules the next displayed quote’s freshness boundary after each earlier expiry; it makes no provider request to refresh stale data.
+
+Task 4 has no durable event replay or outbox. After reconnection, the provider restores current authorized subscriptions and emits the existing synchronization signal; the watchlist page reloads persisted state and receives current cache snapshots where available. Cross-tab changes received while a local watchlist load or mutation is in progress are queued for an authoritative persisted-state reload when that operation settles. Missed events are not replayed, and a cache miss remains unavailable.
+
+## Provider limitations and deployment scope
+
+IndianAPI's observed REST response confirms exchange-specific `currentPrice.NSE` and `currentPrice.BSE` values, but does not confirm a complete quote schema, source timestamp semantics, main-company listing mapping, streaming protocol, or streaming entitlement. Task 6 does not poll the IndianAPI REST endpoint, treat REST response success as a stream, infer instrument mapping, or convert technical data into quotes; it may display only a quote that the existing market-data service has already normalized, validated, and cached. Finnhub streaming currently starts with empty NSE/BSE mappings and entitlements. Therefore the subscription/snapshot/UI architecture is implemented, but actual live NSE/BSE watchlist updates remain unavailable until a provider supplies verified exchange mappings, entitlement, and valid timestamped events.
+
+The quote cache, publisher, socket reference counts, and membership reconciliation are process-local. They are suitable only for the existing single-process deployment model; there is no Redis adapter, cross-instance subscription coordination, durable queue, replay cursor, or delivery guarantee. Socket delivery is best-effort; persisted watchlists remain available over HTTP.
+
+## Verification
+
+Testing and verification: NOT RUN — explicitly deferred until final Signalist project-wide testing.

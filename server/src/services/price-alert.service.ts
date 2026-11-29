@@ -2,6 +2,7 @@ import {
   PRICE_ALERT_LIMITS,
   createPriceAlertRequestFingerprint,
   evaluatePriceAlert,
+  evaluatePriceAlertEvent,
   isValidPriceAlertIdempotencyKey,
   parsePriceAlertListQuery,
   validatePriceAlertConfiguration,
@@ -11,7 +12,10 @@ import {
   type PriceAlertListQuery,
   type PriceAlertStatus,
 } from "../domain/price-alert.js";
+import type { MarketDataPriceEvent } from "../domain/market-data/market-data.types.js";
+import type { PriceAlertLifecyclePayload } from "../realtime/realtime-contracts.js";
 import type { PriceAlertPersistence } from "./price-alert-persistence.service.js";
+import { realtimeEventPublisher } from "./realtime-event-publisher.js";
 
 export type PriceAlertServiceResult =
   | Readonly<{ kind: "created" | "replayed"; alert: PriceAlert }>
@@ -31,6 +35,7 @@ export type PriceAlertService = Readonly<{
   enable: (userId: unknown, alertId: unknown) => Promise<PriceAlertServiceResult>;
   cancel: (userId: unknown, alertId: unknown) => Promise<PriceAlertServiceResult>;
   evaluateObservation: (userId: unknown, alertId: unknown, observation: unknown) => Promise<PriceAlertServiceResult>;
+  evaluateEvent: (alertId: unknown, event: MarketDataPriceEvent) => Promise<PriceAlertServiceResult>;
 }>;
 
 const OBJECT_ID_PATTERN = /^[a-f\d]{24}$/i;
@@ -41,6 +46,21 @@ function isValidUserId(value: unknown): value is string {
 
 function isValidAlertId(value: unknown): value is string {
   return typeof value === "string" && OBJECT_ID_PATTERN.test(value);
+}
+
+function publishAlertLifecycle(
+  userId: string,
+  alert: PriceAlert,
+  eventType: PriceAlertLifecyclePayload["eventType"],
+): void {
+  if (alert.status === "TRIGGERED" || !Number.isFinite(alert.updatedAt.getTime())) return;
+  const occurredAt = new Date(alert.updatedAt.getTime());
+  realtimeEventPublisher.publishPriceAlertLifecycle(
+    userId,
+    { alertId: alert.id, eventType, status: alert.status },
+    `price-alert:${alert.id}:${eventType}:${occurredAt.getTime()}`,
+    occurredAt,
+  );
 }
 
 export function createPriceAlertService(
@@ -85,7 +105,10 @@ export function createPriceAlertService(
           : ["ACTIVE", "DISABLED"];
       if (!from.includes(current.status)) return { kind: "invalid_transition" };
       const updated = await persistence.transitionForUser(ownerId, id, from, target, clock());
-      if (updated) return { kind: "updated", alert: updated };
+      if (updated) {
+        publishAlertLifecycle(ownerId, updated, operation === "disable" ? "disabled" : operation === "enable" ? "enabled" : "cancelled");
+        return { kind: "updated", alert: updated };
+      }
       const raced = await persistence.findForUser(ownerId, id);
       if (!raced) return { kind: "not_found" };
       return raced.status === target
@@ -115,6 +138,7 @@ export function createPriceAlertService(
         });
         if (result.kind === "idempotency_conflict") return { kind: "idempotency_conflict" };
         if (!result.alert) return { kind: "unavailable" };
+        if (result.kind === "created") publishAlertLifecycle(userId, result.alert, "created");
         return { kind: result.kind, alert: result.alert };
       } catch {
         return { kind: "unavailable" };
@@ -158,7 +182,10 @@ export function createPriceAlertService(
       try {
         await prepare();
         const updated = await persistence.updateForUser(userId as string, alertId as string, parsed.configuration, clock());
-        if (updated) return { kind: "updated", alert: updated };
+        if (updated) {
+          publishAlertLifecycle(userId as string, updated, "updated");
+          return { kind: "updated", alert: updated };
+        }
         const existing = await persistence.findForUser(userId as string, alertId as string);
         return existing ? { kind: "invalid_transition" } : { kind: "not_found" };
       } catch {
@@ -181,6 +208,33 @@ export function createPriceAlertService(
         const triggered = await persistence.triggerForUserIfActive(
           userId as string,
           alertId as string,
+          current.instrumentKey,
+          current.condition,
+          current.thresholdPaise,
+          current.updatedAt,
+          evaluation.observedPricePaise,
+          evaluation.observedAt,
+          evaluatedAt,
+        );
+        return triggered
+          ? { kind: "evaluated", evaluation, alert: triggered }
+          : { kind: "evaluated", evaluation: { kind: "not_eligible" } };
+      } catch {
+        return { kind: "unavailable" };
+      }
+    },
+    async evaluateEvent(alertId, event) {
+      if (!isValidAlertId(alertId)) return { kind: "invalid_id" };
+      try {
+        await prepare();
+        const current = await persistence.findById(alertId);
+        if (!current) return { kind: "not_found" };
+        const evaluatedAt = clock();
+        const evaluation = evaluatePriceAlertEvent(current, event, evaluatedAt);
+        if (evaluation.kind !== "condition_met") return { kind: "evaluated", evaluation };
+        const triggered = await persistence.triggerForUserIfActive(
+          current.userId,
+          current.id,
           current.instrumentKey,
           current.condition,
           current.thresholdPaise,

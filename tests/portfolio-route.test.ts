@@ -4,7 +4,10 @@ import test from "node:test";
 import express from "express";
 import type { Request, Response } from "express";
 import { Portfolio, type PortfolioDocument } from "../server/src/models/portfolio.model.ts";
-import { createGetPortfolioHandler } from "../server/src/routes/portfolio.route.ts";
+import {
+  createGetPortfolioHandler,
+  createGetPortfolioPositionsHandler,
+} from "../server/src/routes/portfolio.route.ts";
 
 type FakeResponse = {
   headers: Record<string, string>;
@@ -61,6 +64,40 @@ test("unauthenticated portfolio request returns a safe 401 with no-store", async
   assert.deepEqual(response.body, { error: "unauthorized" });
   assert.equal(response.headers["cache-control"], "no-store");
   assert.equal(initializationCalled, false);
+});
+
+test("holdings are scoped to the verified session and expose only authoritative position fields", async () => {
+  let queriedUserId = "";
+  const handler = createGetPortfolioPositionsHandler({
+    isDatabaseConnected: () => true,
+    getSession: async () => ({ user: { id: "verified-user-1" } }),
+    listPositions: async (userId) => {
+      queriedUserId = userId;
+      return [{
+        userId,
+        exchange: "NSE",
+        symbol: "RELIANCE",
+        quantity: 5,
+        reservedQuantity: 2,
+        costBasisPaise: 123_456,
+      }];
+    },
+  });
+
+  const response = await invokeHandler(handler, { query: { userId: "attacker-query-id" } });
+
+  assert.equal(queriedUserId, "verified-user-1");
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(response.body, {
+    positions: [{
+      exchange: "NSE",
+      symbol: "RELIANCE",
+      quantity: 5,
+      reservedQuantity: 2,
+      costBasisPaise: 123_456,
+    }],
+  });
+  assert.equal(response.headers["cache-control"], "no-store");
 });
 
 test("authenticated request initializes and returns only the verified session user's portfolio", async () => {

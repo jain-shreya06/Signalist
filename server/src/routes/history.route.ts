@@ -41,6 +41,7 @@ function publicOrder(order: OrderDocument) {
     completedAt: order.completedAt?.toISOString() ?? null,
     cancelledAt: order.cancelledAt?.toISOString() ?? null,
     expiredAt: order.expiredAt?.toISOString() ?? null,
+    reconciliationRequiredAt: order.reconciliationRequiredAt?.toISOString() ?? null,
     rejectedAt: order.rejectedAt?.toISOString() ?? null,
     createdAt: order.createdAt.toISOString(),
     updatedAt: order.updatedAt.toISOString(),

@@ -2,9 +2,9 @@
 
 ## Scope and semantics
 
-Signalist supports authenticated paper SELL stop-loss orders for syntactically valid NSE/BSE instrument identities. A stop price is a trigger threshold, not a guaranteed execution price. A future trigger evaluator would consider a SELL threshold reached when an eligible observed price is at or below it; this task does not monitor prices, evaluate triggers, or execute/fill orders. Automatic trigger evaluation is deferred to Task 10 and later real-time integration work.
+Signalist supports authenticated paper SELL stop-loss orders for syntactically valid NSE/BSE instrument identities. A stop price is a trigger threshold, not a guaranteed execution price. A standalone SELL stop-loss can now be conditionally evaluated by Task 10 from a durably accepted event; it is not operationally enabled unless verified provider, exchange-session, transaction, mapping, and worker prerequisites are satisfied. Bracket stop-loss children remain inactive and unsupported.
 
-Orders use the shared `orders` collection, authenticated user's existing portfolio/positions, and existing idempotency service. No new ledger, broker integration, quote dependency, or background worker is added. A valid symbol syntax is not proof that the instrument is officially listed or eligible.
+Orders use the shared `orders` collection, authenticated user's existing portfolio/positions, and existing idempotency service. Task 8 itself added no new ledger, broker integration, quote dependency, or worker; Task 10 later added conditional background processing using the existing architecture. A valid symbol syntax is not proof that the instrument is officially listed or eligible.
 
 ## Validation and API
 
@@ -26,12 +26,12 @@ The response contains presentation fields only. Owner identity is derived from t
 
 - SELL creation reserves only the requested shares from the existing position for the authenticated user and exact exchange/symbol identity. Existing `reservedQuantity` is subtracted from the position quantity; insufficient or already-reserved shares reject the request without creating an order or retaining a reservation.
 - The order, share reservation, and idempotency completion share the existing MongoDB transaction. Reservation updates are conditional; cancellation or expiry performs a conditional `PENDING` terminal transition and releases shares in that same transaction. Repeated stop-loss cancellation reports its existing terminal result without releasing again.
-- Stop-loss orders may expire when listed, retrieved, cancelled, or before another eligible reservation check. Expiry is conditional and transactional; there is no background expiry worker, so an untouched expired order may retain its reservation until one of those paths processes it.
-- Creation never sets a triggered or filled state. There is no trigger state, simulated market event, fabricated execution price, or automatic fill path for stop-loss orders.
+- Stop-loss orders may expire when listed, retrieved, cancelled, or before another eligible reservation check. Expiry is conditional and transactional; a persisted Task 10 expiry job can also process it when the worker is enabled.
+- Creation never sets a triggered or filled state. A standalone SELL stop-loss fill is recorded only after the actual conditional execution and its authoritative transaction commit; no price or fill is fabricated. A terminal job failure holds the pending order in `RECONCILIATION_REQUIRED` without releasing its reserved shares.
 
 ## Frontend
 
-The shared orders page retains limit-order creation and management and adds a SELL stop-loss option. It accepts exchange, symbol, whole-share quantity, INR stop price (converted exactly to paise), and optional expiry; it displays the stored stop price back in INR. Pending stop-loss orders can be cancelled, and terminal orders have no management action. The page explicitly warns that thresholds are not monitored or executed automatically and displays reservation/validation errors. It does not show invented quotes or fills.
+The shared orders page retains limit-order creation and management and adds a SELL stop-loss option. It accepts exchange, symbol, whole-share quantity, INR stop price (converted exactly to paise), and optional expiry; it displays the stored stop price back in INR. Pending stop-loss orders can be cancelled, and terminal orders have no management action. The page and Task 10 documentation disclose that automatic processing depends on currently unverified provider, calendar, transaction, and worker prerequisites; it does not show invented quotes or fills.
 
 ## Verification and limitations
 

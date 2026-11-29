@@ -80,6 +80,16 @@ export function NotificationsPage() {
     void load(page);
   }, [load, page]);
 
+  useEffect(() => {
+    const refresh = () => { void load(page); };
+    window.addEventListener("signalist:notifications-updated", refresh);
+    window.addEventListener("signalist:realtime-resync", refresh);
+    return () => {
+      window.removeEventListener("signalist:notifications-updated", refresh);
+      window.removeEventListener("signalist:realtime-resync", refresh);
+    };
+  }, [load, page]);
+
   async function markOneRead(notification: NotificationItem): Promise<void> {
     if (notification.isRead || busyNotificationId !== null) return;
     setBusyNotificationId(notification.id);
@@ -137,7 +147,7 @@ export function NotificationsPage() {
         </button>
       </div>
     </header>
-    <p className="notifications-delivery-note">Notifications are saved to your account and available here. Live delivery is not enabled yet.</p>
+    <p className="notifications-delivery-note">Notifications remain saved to your account. Connected sessions refresh this history when a persisted notification changes.</p>
     <section className="notifications-panel" aria-label="Notification history">
       <div className="notifications-toolbar">
         <label htmlFor="notification-read-filter">Show</label>
@@ -196,8 +206,21 @@ export function NotificationNavigationLink() {
 
   useEffect(() => {
     void refresh();
+    const updateCount = (event: Event) => {
+      if (!(event instanceof CustomEvent)) return;
+      const unreadCount = event.detail?.unreadCount;
+      if (typeof unreadCount === "number" && Number.isSafeInteger(unreadCount) && unreadCount >= 0) {
+        setUnreadCount(unreadCount);
+      }
+    };
     window.addEventListener("signalist:notifications-updated", refresh);
-    return () => window.removeEventListener("signalist:notifications-updated", refresh);
+    window.addEventListener("signalist:realtime-resync", refresh);
+    window.addEventListener("signalist:notification-count", updateCount);
+    return () => {
+      window.removeEventListener("signalist:notifications-updated", refresh);
+      window.removeEventListener("signalist:realtime-resync", refresh);
+      window.removeEventListener("signalist:notification-count", updateCount);
+    };
   }, [refresh]);
 
   const label = unreadCount === null ? "Notifications" : `Notifications, ${unreadCount} unread`;

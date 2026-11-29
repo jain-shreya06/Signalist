@@ -2,7 +2,7 @@
 
 ## Scope
 
-Watchlists are an authenticated, persisted collection of canonical Indian-equity identifiers. They store no market prices, quote metadata, trade quantities, orders, portfolio balances, or holdings. This task adds no market-data requests or streaming behavior; WebSocket ingestion, Redis, Socket.IO, and live watchlist updates remain out of scope for Task 6 and later tasks.
+Watchlists are an authenticated, persisted collection of canonical Indian-equity identifiers. They store no market prices, quote metadata, trade quantities, orders, portfolio balances, or holdings. Task 6 adds transient validated quote presentation and authenticated subscriptions without changing this persistence model; the Task 3 ingestion pipeline remains the only market-data source, and Redis remains postponed.
 
 ## Recovery audit and final checklist
 
@@ -74,7 +74,7 @@ Error codes include `unauthorized`, `invalid_request`, `invalid_name`, `duplicat
 
 ## Frontend
 
-The protected React route `/app/watchlists` uses `client/src/watchlists/watchlists-api.ts` for same-origin, cookie-authenticated, no-store requests and strict response parsing. `WatchlistsController` refreshes from persisted API state after successful mutations and prevents overlapping UI submissions. The page supports list selection, create/rename/delete, NSE/BSE selection, symbol validation, add/remove, and accessible move-up/move-down ordering. It displays no fabricated prices, company metadata, or real-time status. Server ownership remains authoritative.
+The protected React route `/app/watchlists` uses `client/src/watchlists/watchlists-api.ts` for same-origin, cookie-authenticated, no-store requests and strict response parsing. `WatchlistsController` refreshes from persisted API state after successful mutations and prevents overlapping UI submissions. The page supports list selection, create/rename/delete, NSE/BSE selection, symbol validation, add/remove, and accessible move-up/move-down ordering. Task 6 displays only validated transient normalized quotes when supplied by the existing cache/stream path; missing, stale, unsupported, disconnected, and connected-without-data states remain explicit. Server ownership remains authoritative.
 
 ## Tests and verification boundaries
 

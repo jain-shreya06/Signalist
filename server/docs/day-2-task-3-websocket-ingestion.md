@@ -20,7 +20,7 @@ The adapter implements the documented transport/message shape behind a mockable 
 - `FinnhubWebSocketAdapter` in `server/src/providers/finnhub/finnhub-websocket.adapter.ts` owns Finnhub-specific URL authentication, JSON commands, trade-frame parsing, and explicit `providerInstrumentId` mapping.
 - `MarketDataPriceEvent` is the normalized event: canonical exchange/symbol identity, INR paise, provider observation time, local receipt time, provider ID/instrument ID, data mode, and a stable event fingerprint. Raw provider messages and errors are not published.
 - The ingestion service validates provider identity, canonical instrument identity, paise, timestamps, data mode, and event ID; rejects future/stale, duplicate, and older events; serializes processing per instrument; then attempts cache update before internal publication.
-- `InMemoryMarketDataEventPublisher` is a synchronous server-only publication boundary intended for future Task 4 consumption. Subscriber failures are isolated. There is no browser connection, Socket.IO, Redis Pub/Sub, persistent broker, or durable event queue.
+- The existing `InMemoryMarketDataEventPublisher` implements `MarketDataEventPublisher`; Task 4 extends this same publisher with realtime notification/read-state subscribers. Task 3 market-data subscribers remain available, and subscriber failures are isolated. The shared in-memory publisher is not a persistent broker or durable event queue.
 
 ## Cache and freshness
 
@@ -45,9 +45,9 @@ The adapter uses the Node global `WebSocket` if available, or an injected factor
 - No real Finnhub connection or credentials were used. All WebSocket tests use mocked sockets.
 - NSE/BSE streaming support and entitlement are unverified, so production startup remains fail-closed and no symbols are subscribed.
 - No quote freshness, quote fields, REST routes, market-order logic, alerts, notifications, or financial data are mutated by stream ingestion.
-- MongoDB remains the financial source of truth; this pipeline does not persist market events or add a financial ledger.
-- Redis, Socket.IO, frontend streaming, background workers, automatic price-alert evaluation, and live notification delivery are out of scope.
-- The in-memory publisher is process-local and non-durable; downstream Task 4 delivery is not implemented.
+- MongoDB remains the financial source of truth; this provider adapter does not persist market events or add a financial ledger. Task 10 later added optional durable event-job insertion in the streaming service before cache updates/publication when its worker is enabled.
+- Task 6 consumes the normalized publisher and quote cache for authenticated watchlist presentation; it does not add another ingestion path, provider connection, or polling loop. Task 3 itself does not add Redis, multi-instance Socket.IO scaling, a background worker, or automatic price-alert evaluation; Task 10 later added the MongoDB-backed worker and conditional event evaluation.
+- Task 4 provides best-effort authenticated Socket.IO delivery. The in-memory publisher is process-local and non-durable; missed notifications are recovered from their persistent HTTP API, not replayed from the publisher.
 
 ## Tests and verification
 

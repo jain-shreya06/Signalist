@@ -116,6 +116,10 @@ PriceAlertSchema.index(
   { userId: 1, exchange: 1, symbol: 1, createdAt: -1, _id: -1 },
   { name: "idx_price_alerts_user_exchange_symbol" },
 );
+PriceAlertSchema.index(
+  { exchange: 1, symbol: 1, status: 1, _id: 1 },
+  { name: "idx_price_alerts_instrument_status_id" },
+);
 
 export const PriceAlert: Model<PriceAlertDocument> =
   (models.PriceAlert as Model<PriceAlertDocument> | undefined) ??

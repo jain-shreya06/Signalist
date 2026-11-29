@@ -7,6 +7,7 @@ import { PortfolioSummary } from "@/portfolio/portfolio-summary";
 import { MarketDataPanel } from "@/market-data/market-data-panel";
 import { useAuth } from "./session-context";
 import { NotificationNavigationLink } from "@/notifications/notifications-page";
+import { useRealtime } from "@/realtime/realtime-provider";
 
 function AuthShell({ title, subtitle, children, footer }: { title: string; subtitle: string; children: React.ReactNode; footer: React.ReactNode }) {
   return (
@@ -115,6 +116,7 @@ export function SignInPage() {
 
 export function ApplicationLayout() {
   const { state, signOut } = useAuth();
+  const { status: realtimeStatus } = useRealtime();
   const navigate = useNavigate();
   const [error, setError] = useState("");
   const [isSigningOut, setIsSigningOut] = useState(false);
@@ -127,8 +129,14 @@ export function ApplicationLayout() {
     finally { setIsSigningOut(false); }
   }
 
+  const realtimeLabel = realtimeStatus === "connected" ? "Connected" :
+    realtimeStatus === "connecting" ? "Connecting" :
+      realtimeStatus === "reconnecting" ? "Reconnecting" :
+        realtimeStatus === "authentication_rejected" ? "Session rejected" :
+          realtimeStatus === "unavailable" ? "Unavailable" : "Disconnected";
+
   return <main className="workspace-page">
-    <header className="workspace-header"><Link to="/app" className="brand-mark"><span className="brand-icon">S</span><span>Signalist</span></Link><nav className="workspace-actions" aria-label="Account navigation"><Link to="/app/orders">Orders</Link><Link to="/app/history">History</Link><Link to="/app/price-alerts">Price Alerts</Link><NotificationNavigationLink /><Link to="/app/watchlists">Watchlists</Link><Link to="/app/account">Account</Link><button className="button button-secondary" onClick={() => void handleSignOut()} disabled={isSigningOut}>{isSigningOut ? "Signing out..." : "Sign out"}</button></nav></header>
+    <header className="workspace-header"><Link to="/app" className="brand-mark"><span className="brand-icon">S</span><span>Signalist</span></Link><nav className="workspace-actions" aria-label="Account navigation"><Link to="/app/orders">Orders</Link><Link to="/app/history">History</Link><Link to="/app/price-alerts">Price Alerts</Link><NotificationNavigationLink /><Link to="/app/watchlists">Watchlists</Link><Link to="/app/account">Account</Link><span role="status" aria-live="polite">Updates: {realtimeLabel}</span><button className="button button-secondary" onClick={() => void handleSignOut()} disabled={isSigningOut}>{isSigningOut ? "Signing out..." : "Sign out"}</button></nav></header>
     {error && <p className="form-message form-error" role="alert">{error}</p>}
     <Outlet />
   </main>;

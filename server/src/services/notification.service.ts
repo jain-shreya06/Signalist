@@ -7,6 +7,7 @@ import {
 } from "../domain/notifications.js";
 import type { NotificationPersistence } from "./notification-persistence.service.js";
 import { notificationPersistence } from "./notification-persistence.service.js";
+import { realtimeEventPublisher } from "./realtime-event-publisher.js";
 
 export type NotificationServiceResult =
   | Readonly<{ kind: "listed"; items: readonly NotificationRecord[]; page: number; pageSize: number; totalItems: number; totalPages: number }>
@@ -78,7 +79,28 @@ export function createNotificationService(
       try {
         await prepare();
         const notification = await persistence.markReadForUser(userId, rawNotificationId, validNow());
-        return notification ? { kind: "read", notification } : { kind: "not_found" };
+        if (!notification) return { kind: "not_found" };
+        let unreadCount: number | undefined;
+        try {
+          unreadCount = await persistence.unreadCountForUser(userId);
+        } catch {
+          unreadCount = undefined;
+        }
+        const readAt = notification.readAt;
+        if (notification.isRead && readAt && Number.isFinite(readAt.getTime())) {
+          realtimeEventPublisher.publishNotificationReadState(
+            userId,
+            {
+              notificationId: notification.id,
+              isRead: true,
+              readAt: readAt.toISOString(),
+              ...(unreadCount === undefined ? {} : { unreadCount }),
+            },
+            `notification:${notification.id}:read:${readAt.toISOString()}`,
+            readAt,
+          );
+        }
+        return { kind: "read", notification };
       } catch {
         return { kind: "unavailable" };
       }
@@ -90,6 +112,14 @@ export function createNotificationService(
         const readAt = validNow();
         const updatedCount = await persistence.markAllReadForUser(userId, readAt);
         const unreadCount = await persistence.unreadCountForUser(userId);
+        if (updatedCount > 0) {
+          realtimeEventPublisher.publishNotificationReadState(
+            userId,
+            { notificationId: null, isRead: true, readAt: readAt.toISOString(), unreadCount },
+            `notifications:read-all:${readAt.toISOString()}`,
+            readAt,
+          );
+        }
         return { kind: "read_all", updatedCount, unreadCount, readAt };
       } catch {
         return { kind: "unavailable" };

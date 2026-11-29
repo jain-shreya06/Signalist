@@ -14,6 +14,7 @@ import type {
   HistoricalCandle,
   HistoricalInterval,
   NormalizedQuote,
+  ProviderCapabilityDescriptor,
 } from "../../domain/market-data/market-data.types.js";
 import type {
   FinnhubAdapterConfiguration,
@@ -607,6 +608,7 @@ export function normalizeFinnhubCandles(
 
 export type FinnhubAdapter = Readonly<{
   readonly providerId: "finnhub";
+  readonly capabilities: ProviderCapabilityDescriptor;
   normalizeQuote(
     instrument: FinnhubInstrument,
     response: unknown,
@@ -802,8 +804,69 @@ export function createFinnhubAdapter(
     );
   }
 
+  function conditionalCapabilities(exchange: "NSE" | "BSE"): Readonly<{
+    quote: boolean;
+    candles: boolean;
+  }> {
+    const hasMapping = configuration.mappings.some((mapping) =>
+      mapping.exchange === exchange &&
+      resolveProviderInstrument(configuration.mappings, {
+        exchange,
+        symbol: mapping.canonicalSymbol,
+      }).success,
+    );
+    if (!hasMapping) return { quote: false, candles: false };
+    const quoteAvailable = [configuration.quote, configuration.quoteFallback].some((quote) =>
+      quote !== undefined &&
+      entitlementSupports(quote.entitlement, exchange, "quote", quote.dataMode),
+    );
+    const candle = configuration.candle;
+    const candleAvailable = candle !== undefined &&
+      entitlementSupports(candle.entitlement, exchange, "historical", candle.dataMode, candle.verifiedAccountPlan) &&
+      (verifiedHistoricalIntervals(candle.entitlement) ?? []).some((interval) =>
+        isRecord(candle.resolutionMap) &&
+        typeof candle.resolutionMap[interval] === "string" &&
+        candle.resolutionMap[interval]!.trim().length > 0,
+      );
+    return { quote: quoteAvailable, candles: candleAvailable };
+  }
+  const nse = conditionalCapabilities("NSE");
+  const bse = conditionalCapabilities("BSE");
+  const quoteAvailable = nse.quote || bse.quote;
+  const candleAvailable = nse.candles || bse.candles;
+  const capabilities: ProviderCapabilityDescriptor = Object.freeze({
+    adapterImplementation: { quotes: true, candles: true, streaming: false },
+    credentialsConfigured: typeof configuration.token === "string" && configuration.token.trim().length > 0,
+    authenticationEvidence: "not_probed",
+    exchangeCoverage: {
+      nse: nse.quote || nse.candles ? "unverified" : "unsupported",
+      bse: bse.quote || bse.candles ? "unverified" : "unsupported",
+    },
+    mappingConfidence: configuration.mappings.length > 0 ? "explicit_but_unverified" : "unavailable",
+    timestampSemantics: quoteAvailable || candleAvailable ? "unverified" : "unavailable",
+    timestampFreshness: quoteAvailable || candleAvailable ? "not_attested" : "unavailable",
+    rateLimits: "unknown",
+    providerAvailability: typeof configuration.token === "string" && configuration.token.trim()
+      ? "configured"
+      : "unconfigured",
+    entitlement: quoteAvailable || candleAvailable
+      ? "operator_attested"
+      : configuration.quote || configuration.quoteFallback || configuration.candle
+        ? "unverified"
+        : "not_configured",
+    quotes: quoteAvailable ? "conditionally_available" : "unsupported",
+    candles: candleAvailable ? "conditionally_available" : "unsupported",
+    streaming: "unsupported",
+    nse: nse.quote || nse.candles ? "conditionally_available" : "unsupported",
+    bse: bse.quote || bse.candles ? "conditionally_available" : "unsupported",
+    instrumentMapping: configuration.mappings.length > 0 ? "explicit_per_instrument" : "unavailable",
+    sourceTimestamp: quoteAvailable || candleAvailable ? "provider_timestamp" : "unavailable",
+    marketDepth: "unsupported",
+  });
+
   return {
     providerId: FINNHUB_PROVIDER_ID,
+    capabilities,
     normalizeQuote(instrument, response, fetchedAt) {
       return normalizeFinnhubQuote(instrument, response, fetchedAt, configuration);
     },

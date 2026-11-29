@@ -8,12 +8,13 @@ import {
 } from "./trading-validation.js";
 
 const ALLOWED_NEXT_STATUSES: Readonly<Record<OrderStatus, readonly OrderStatus[]>> = {
-  PENDING: ["PARTIALLY_FILLED", "FILLED", "CANCELLED", "REJECTED", "EXPIRED"],
+  PENDING: ["PARTIALLY_FILLED", "FILLED", "CANCELLED", "REJECTED", "EXPIRED", "RECONCILIATION_REQUIRED"],
   PARTIALLY_FILLED: ["PARTIALLY_FILLED", "FILLED", "CANCELLED"],
   FILLED: [],
   CANCELLED: [],
   REJECTED: [],
   EXPIRED: [],
+  RECONCILIATION_REQUIRED: [],
 };
 
 export type OrderTransitionInput = {
@@ -59,6 +60,7 @@ export function isOrderFillStateConsistent(
     case "PENDING":
     case "REJECTED":
     case "EXPIRED":
+    case "RECONCILIATION_REQUIRED":
       return filledQuantity === 0;
     case "PARTIALLY_FILLED":
       return filledQuantity > 0 && filledQuantity < orderedQuantity;

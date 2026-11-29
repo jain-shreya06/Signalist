@@ -181,6 +181,10 @@ function createFixture(options: {
         order.userId === userId && order.idempotencyRecordId?.toString() === idempotencyRecordId,
       ) ?? null;
     },
+    async findOrderById(orderId: string, session: ClientSession) {
+      sessions.push(session);
+      return orders.get(orderId) ?? null;
+    },
     async findOrder(orderId: string, userId: string, session: ClientSession) {
       sessions.push(session);
       const order = orders.get(orderId);
@@ -215,6 +219,20 @@ function createFixture(options: {
         return false;
       }
       Object.assign(order, { status: "REJECTED", rejectionCode, rejectedAt });
+      return true;
+    },
+    async transitionPendingToReconciliationRequired(
+      orderId: string,
+      userId: string,
+      reconciliationRequiredAt: Date,
+      session: ClientSession,
+    ) {
+      sessions.push(session);
+      const order = orders.get(orderId);
+      if (!order || order.userId !== userId || order.status !== "PENDING" || order.filledQuantity !== 0) {
+        return false;
+      }
+      Object.assign(order, { status: "RECONCILIATION_REQUIRED", reconciliationRequiredAt });
       return true;
     },
     async createTrade(fields: Record<string, unknown>, session: ClientSession) {
@@ -274,7 +292,7 @@ async function fillInTransaction(
 
 test("public lifecycle module and service expose no standalone fill operation", () => {
   const fixture = createFixture();
-  for (const fillName of ["fillPendingOrder", "fillPendingOrderInTransaction"]) {
+  for (const fillName of ["fillPendingOrder", "fillPendingOrderInTransaction", "fillPendingConditionalOrderInTransaction"]) {
     assert.equal(fillName in fixture.service, false);
     assert.equal(fillName in orderLifecycleModule, false);
     assert.equal(fillName in orderLifecycleModule.orderLifecycle, false);
@@ -440,6 +458,36 @@ test("rejected order has zero fill, stable rejection code, and no Trade", async 
   assert.equal(fixture.idempotencyRecord().rejectionCode, "market_closed");
   assert.equal(fixture.notificationEvents().length, 1);
   assert.equal(fixture.notificationEvents()[0]?.eventType, "ORDER_REJECTED");
+});
+
+test("holds an eligible conditional order for reconciliation without creating a fill or notification", async () => {
+  const fixture = createFixture();
+  const orderId = new Types.ObjectId().toString();
+  const requiredAt = new Date(FIXED_NOW.getTime());
+  fixture.orders.set(orderId, {
+    _id: new Types.ObjectId(orderId),
+    userId: USER_ID,
+    exchange: "NSE",
+    symbol: "RELIANCE",
+    side: "BUY",
+    orderType: "LIMIT",
+    quantity: 3,
+    filledQuantity: 0,
+    limitPricePaise: 1_000,
+    status: "PENDING",
+    createdAt: FIXED_NOW,
+    updatedAt: FIXED_NOW,
+  } as unknown as OrderDocument);
+
+  const first = await fixture.service.markConditionalOrderForReconciliation(orderId);
+  const second = await fixture.service.markConditionalOrderForReconciliation(orderId);
+
+  assert.deepEqual(first, { kind: "reconciliation_required", orderId });
+  assert.deepEqual(second, { kind: "already_reconciliation_required", orderId });
+  assert.equal(fixture.orders.get(orderId)?.status, "RECONCILIATION_REQUIRED");
+  assert.equal(fixture.orders.get(orderId)?.reconciliationRequiredAt?.getTime(), requiredAt.getTime());
+  assert.equal(fixture.trades().length, 0);
+  assert.deepEqual(fixture.notificationEvents(), []);
 });
 
 test("invalid rejection codes, mismatched request, and wrong owner cannot change order state", async () => {

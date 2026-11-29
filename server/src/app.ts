@@ -4,10 +4,16 @@ import { getAuth } from "./auth.js";
 import { isDatabaseConnected } from "./database.js";
 import { mapAuthProfile } from "./profile.js";
 import { initializePortfolio } from "./services/portfolio-initialization.service.js";
-import { createGetPortfolioHandler } from "./routes/portfolio.route.js";
+import {
+  createGetPortfolioHandler,
+  createGetPortfolioPositionsHandler,
+} from "./routes/portfolio.route.js";
 import { createMarketDataRouteHandlers } from "./routes/market-data.route.js";
 import { createWatchlistRouteHandlers } from "./routes/watchlist.route.js";
-import { createLimitOrderRouteHandlers } from "./routes/limit-order.route.js";
+import {
+  createLimitOrderRouteHandlers,
+  type ConditionalOrderMonitoringStatus,
+} from "./routes/limit-order.route.js";
 import { createHistoryRouteHandlers } from "./routes/history.route.js";
 import { createPriceAlertRouteHandlers } from "./routes/price-alert.route.js";
 import { createNotificationRouteHandlers } from "./routes/notification.route.js";
@@ -19,13 +25,13 @@ import {
 import {
   createMarketDataService,
   type MarketDataProvider,
-  type MarketDataProviderResult,
 } from "./services/market-data.service.js";
-import { createMarketOrderEligibilityService } from "./services/market-order-eligibility.service.js";
+import { createMarketOrderEligibilityService, type MarketOrderEligibilityService } from "./services/market-order-eligibility.service.js";
 import { createPersistedBuyExecutionService } from "./services/buy-execution.service.js";
 import { createPersistedSellExecutionService } from "./services/sell-execution.service.js";
 import { createHistoryService, type HistoryService } from "./services/history.service.js";
 import { historyPersistence } from "./services/history-persistence.service.js";
+import { positionPersistence } from "./services/position-persistence.service.js";
 import { createWatchlistService, type WatchlistService } from "./services/watchlist.service.js";
 import { watchlistRepository } from "./services/watchlist-persistence.service.js";
 import { createPriceAlertService, type PriceAlertService } from "./services/price-alert.service.js";
@@ -35,24 +41,8 @@ import { notificationPersistence } from "./services/notification-persistence.ser
 import { limitOrderService as persistedLimitOrderService } from "./services/limit-order-persistence.service.js";
 import type { LimitOrderService } from "./services/limit-order.service.js";
 import { InMemoryQuoteCache, type QuoteCache } from "./services/market-data-quote-cache.js";
-import type {
-  HistoricalCandle,
-  InstrumentIdentity,
-  NormalizedQuote,
-} from "./domain/market-data/market-data.types.js";
-
-const unavailableMarketDataProvider: MarketDataProvider = {
-  async fetchQuote(
-    _instrument: InstrumentIdentity,
-  ): Promise<MarketDataProviderResult<NormalizedQuote>> {
-    return { success: false, error: "entitlement_unverified" };
-  },
-  async fetchCandles(
-    _instrument: InstrumentIdentity,
-  ): Promise<MarketDataProviderResult<readonly HistoricalCandle[]>> {
-    return { success: false, error: "entitlement_unverified" };
-  },
-};
+import { createConfiguredMarketDataProvider } from "./providers/market-data-provider.js";
+import { publishWatchlistChanged } from "./services/realtime-event-publisher.js";
 
 export function createApp(dependencies: {
   marketDataProvider?: MarketDataProvider;
@@ -64,6 +54,10 @@ export function createApp(dependencies: {
   buyExecutionService?: BuyOrderExecutionService;
   sellExecutionService?: SellOrderExecutionService;
   limitOrderService?: LimitOrderService;
+  getConditionalOrderMonitoringStatus?: (
+    instrument: Readonly<{ exchange: string; symbol: string }>,
+  ) => Promise<ConditionalOrderMonitoringStatus>;
+  marketOrderEligibilityService?: MarketOrderEligibilityService;
   historyService?: HistoryService;
   priceAlertService?: PriceAlertService;
   notificationService?: NotificationService;
@@ -80,10 +74,11 @@ const getOrderSession = dependencies.getOrderSession ?? (async (request: Request
 
 const marketDataCache = dependencies.marketDataCache ?? new InMemoryQuoteCache();
 const marketDataService = createMarketDataService(
-  dependencies.marketDataProvider ?? unavailableMarketDataProvider,
+  dependencies.marketDataProvider ?? createConfiguredMarketDataProvider(),
   { cache: marketDataCache },
 );
 app.locals.marketDataCache = marketDataCache;
+app.locals.marketDataService = marketDataService;
 const marketDataHandlers = createMarketDataRouteHandlers({
   getSession: dependencies.getMarketDataSession ?? (async (request) => {
     const auth = await getAuth();
@@ -94,15 +89,17 @@ const marketDataHandlers = createMarketDataRouteHandlers({
   }),
   marketDataService,
 });
-const orderEligibilityService = createMarketOrderEligibilityService({
+const orderEligibilityService = dependencies.marketOrderEligibilityService ?? createMarketOrderEligibilityService({
   fetchQuote: (instrument) => marketDataService.fetchQuote(instrument),
 });
+app.locals.marketOrderEligibilityService = orderEligibilityService;
 const orderHandlers = createOrderRouteHandlers({
   getSession: getOrderSession,
   buyExecutionService: dependencies.buyExecutionService ?? createPersistedBuyExecutionService(orderEligibilityService),
   sellExecutionService: dependencies.sellExecutionService ?? createPersistedSellExecutionService(orderEligibilityService),
 });
 const activeLimitOrderService = dependencies.limitOrderService ?? persistedLimitOrderService;
+app.locals.limitOrderService = activeLimitOrderService;
 const historyHandlers = createHistoryRouteHandlers({
   getSession: getOrderSession,
   historyService: dependencies.historyService ?? createHistoryService({
@@ -110,6 +107,12 @@ const historyHandlers = createHistoryRouteHandlers({
     refreshExpiredOrders: (userId) => activeLimitOrderService.refreshExpiredOrders(userId),
   }),
 });
+const activeWatchlistService = dependencies.watchlistService ?? createWatchlistService(
+  watchlistRepository,
+  () => new Date(),
+  publishWatchlistChanged,
+);
+app.locals.watchlistService = activeWatchlistService;
 const watchlistHandlers = createWatchlistRouteHandlers({
   getSession: dependencies.getWatchlistSession ?? (async (request) => {
     const auth = await getAuth();
@@ -118,15 +121,26 @@ const watchlistHandlers = createWatchlistRouteHandlers({
       query: { disableRefresh: true },
     });
   }),
-  watchlistService: dependencies.watchlistService ?? createWatchlistService(watchlistRepository),
+  watchlistService: activeWatchlistService,
 });
+const activePriceAlertService = dependencies.priceAlertService ?? createPriceAlertService(priceAlertPersistence);
+app.locals.priceAlertService = activePriceAlertService;
 const priceAlertHandlers = createPriceAlertRouteHandlers({
   getSession: getOrderSession,
-  priceAlertService: dependencies.priceAlertService ?? createPriceAlertService(priceAlertPersistence),
+  priceAlertService: activePriceAlertService,
 });
 const limitOrderHandlers = createLimitOrderRouteHandlers({
   getSession: getOrderSession,
   limitOrderService: activeLimitOrderService,
+  getConditionalOrderMonitoringStatus: (instrument) => {
+    if (dependencies.getConditionalOrderMonitoringStatus) {
+      return dependencies.getConditionalOrderMonitoringStatus(instrument);
+    }
+    const readStatus = app.locals.getConditionalOrderMonitoringStatus;
+    return typeof readStatus === "function"
+      ? readStatus(instrument)
+      : Promise.resolve("status_unavailable");
+  },
 });
 const notificationHandlers = createNotificationRouteHandlers({
   getSession: getOrderSession,
@@ -198,6 +212,11 @@ app.get("/api/portfolio", createGetPortfolioHandler({
     });
   },
   initializePortfolio,
+}));
+app.get("/api/portfolio/positions", createGetPortfolioPositionsHandler({
+  isDatabaseConnected,
+  getSession: getOrderSession,
+  listPositions: (userId) => positionPersistence.listForUserReadOnly(userId),
 }));
 
 app.get("/api/market-data/quote", marketDataHandlers.getQuote);

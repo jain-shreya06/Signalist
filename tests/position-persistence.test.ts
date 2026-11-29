@@ -43,6 +43,9 @@ function createFixture(options: {
         .filter((row) => row.userId === userId)
         .map((row) => row as unknown as PositionDocument);
     },
+    findForUserReadOnly: async (userId) => [...rows.values()]
+      .filter((row) => row.userId === userId)
+      .map((row) => row as unknown as PositionDocument),
     create: async (identity, state, session) => {
       sessions.push(session);
       const key = identityKey(identity);
@@ -120,6 +123,25 @@ test("position identity is scoped by user, exchange, and normalized symbol", asy
   }, SESSION))?.quantity, 1);
   assert.equal((await fixture.service.findForUser(USER_A, SESSION)).length, 2);
   assert.ok(fixture.sessions.every((session) => session === SESSION));
+});
+
+test("read-only position listing is user-scoped and does not require a transaction session", async () => {
+  const fixture = createFixture();
+  await fixture.service.prepare();
+  await fixture.service.addPositionForPurchase({
+    userId: USER_A, exchange: "NSE", symbol: "RELIANCE", quantity: 2, executionPricePaise: 100,
+  }, SESSION);
+  await fixture.service.addPositionForPurchase({
+    userId: USER_B, exchange: "BSE", symbol: "TCS", quantity: 3, executionPricePaise: 200,
+  }, SESSION);
+  const sessionsBeforeRead = fixture.sessions.length;
+
+  const positions = await fixture.service.listForUserReadOnly(USER_A);
+
+  assert.equal(positions.length, 1);
+  assert.equal(positions[0]?.userId, USER_A);
+  assert.equal(positions[0]?.symbol, "RELIANCE");
+  assert.equal(fixture.sessions.length, sessionsBeforeRead);
 });
 
 test("purchase and sale updates affect only the exact owner, exchange, and symbol identity", async () => {

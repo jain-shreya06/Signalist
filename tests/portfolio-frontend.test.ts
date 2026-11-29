@@ -8,6 +8,7 @@ import {
   formatPortfolioDate,
   INITIAL_PORTFOLIO_LOAD_STATE,
   parsePortfolio,
+  parsePortfolioPositions,
 } from "../client/src/portfolio/portfolio-api.ts";
 
 const validPayload = {
@@ -56,6 +57,21 @@ test("total cash adds integer paise and rejects unsafe overflow", () => {
   assert.throws(() => calculateTotalCashPaise({ availableCashPaise: Number.MAX_SAFE_INTEGER, reservedCashPaise: 1 }), RangeError);
   assert.throws(() => calculateTotalCashPaise({ availableCashPaise: -1, reservedCashPaise: 1 }), RangeError);
   assert.throws(() => calculateTotalCashPaise({ availableCashPaise: 0.5, reservedCashPaise: 1 }), RangeError);
+});
+
+test("holdings validation preserves whole shares, reservations, and aggregate cost basis", () => {
+  const positions = [{
+    exchange: "NSE",
+    symbol: "RELIANCE",
+    quantity: 5,
+    reservedQuantity: 2,
+    costBasisPaise: 123_456,
+  }];
+  assert.deepEqual(parsePortfolioPositions({ positions }), positions);
+  assert.equal(parsePortfolioPositions({ positions: [{ ...positions[0], reservedQuantity: 6 }] }), null);
+  assert.equal(parsePortfolioPositions({ positions: [{ ...positions[0], quantity: 1.5 }] }), null);
+  assert.equal(parsePortfolioPositions({ positions: [{ ...positions[0], costBasisPaise: Number.MAX_SAFE_INTEGER + 1 }] }), null);
+  assert.equal(parsePortfolioPositions({ positions: [{ ...positions[0], exchange: "BSE", symbol: " " }] }), null);
 });
 
 test("null last reset date displays Never reset", () => {

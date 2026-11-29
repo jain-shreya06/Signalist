@@ -8,6 +8,7 @@ import { portfolioPersistence } from "./portfolio-persistence.service.js";
 import { positionPersistence } from "./position-persistence.service.js";
 import { createLimitOrderService } from "./limit-order.service.js";
 import { notificationPersistence } from "./notification-persistence.service.js";
+import { backgroundJobPersistence } from "./background-job-persistence.service.js";
 
 export const limitOrderService = createLimitOrderService({
   ensureOrderIndexes,
@@ -41,6 +42,10 @@ export const limitOrderService = createLimitOrderService({
     if (session) query = query.session(session);
     return query.exec();
   },
+  findOrderById: (orderId) => Order.findById(orderId).exec(),
+  prepareBackgroundQueue: backgroundJobPersistence.prepare,
+  enqueueOrderExpiryInTransaction: (orderId, scheduledAt, session) =>
+    backgroundJobPersistence.enqueueOrderExpiryInTransaction(orderId, scheduledAt, session),
   findOrderForIdempotency: (userId, recordId, session) =>
     Order.findOne({ userId, idempotencyRecordId: recordId }).session(session).exec(),
   listOrders: (userId) => Order.find({ userId }).sort({ createdAt: -1, _id: -1 }).exec(),

@@ -25,6 +25,7 @@ test("allows every transition in the order status policy", () => {
     { ...VALID_TRANSITION, nextStatus: "CANCELLED", nextFilledQuantity: 0 },
     { ...VALID_TRANSITION, nextStatus: "REJECTED", nextFilledQuantity: 0 },
     { ...VALID_TRANSITION, nextStatus: "EXPIRED", nextFilledQuantity: 0 },
+    { ...VALID_TRANSITION, nextStatus: "RECONCILIATION_REQUIRED", nextFilledQuantity: 0 },
     {
       ...VALID_TRANSITION,
       currentStatus: "PARTIALLY_FILLED",
@@ -84,8 +85,8 @@ test("rejects every disallowed transition from nonterminal states", () => {
   }
 });
 
-test("terminal statuses cannot transition, including to themselves", () => {
-  const terminalStatuses: OrderStatus[] = ["FILLED", "CANCELLED", "REJECTED", "EXPIRED"];
+test("terminal statuses and reconciliation holds cannot transition automatically", () => {
+  const terminalStatuses: OrderStatus[] = ["FILLED", "CANCELLED", "REJECTED", "EXPIRED", "RECONCILIATION_REQUIRED"];
   const statuses: OrderStatus[] = [
     "PENDING",
     "PARTIALLY_FILLED",

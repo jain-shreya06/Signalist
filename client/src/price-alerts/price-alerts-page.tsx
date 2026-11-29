@@ -104,6 +104,16 @@ export function PriceAlertsPage() {
     void load(page);
   }, [load, page]);
 
+  useEffect(() => {
+    const refresh = () => { void load(page); };
+    window.addEventListener("signalist:price-alerts-updated", refresh);
+    window.addEventListener("signalist:realtime-resync", refresh);
+    return () => {
+      window.removeEventListener("signalist:price-alerts-updated", refresh);
+      window.removeEventListener("signalist:realtime-resync", refresh);
+    };
+  }, [load, page]);
+
   function updateForm(field: keyof AlertForm, value: string): void {
     setForm((current) => ({ ...current, [field]: value }));
   }
@@ -177,7 +187,7 @@ export function PriceAlertsPage() {
     <React.Fragment><section className="price-alerts-page" aria-labelledby="price-alerts-title">
       <header className="price-alerts-heading">
         <div><p className="eyebrow">Personal market conditions</p><h1 id="price-alerts-title">Price Alerts</h1></div>
-        <p>Saved alerts are not monitored against market prices yet. Automatic evaluation will be added with the real-time event-processing phase.</p>
+        <p>Alerts are evaluated only from accepted market events when the background worker and verified market-data/session prerequisites are available. The worker is disabled by default; automatic monitoring is not guaranteed.</p>
       </header>
 
       {error && <p className="price-alert-message price-alert-error" role="alert">{error}</p>}

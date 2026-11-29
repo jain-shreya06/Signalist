@@ -6,6 +6,8 @@ import {
   RECONCILIATION_FINDING_CODES as CODES,
   ReconciliationUnavailableError,
   type ReconciliationIdempotencyRecord,
+  type ReconciliationBackgroundJobRecord,
+  type ReconciliationPriceAlertRecord,
   type ReconciliationOrderRecord,
   type ReconciliationPortfolioRecord,
   type ReconciliationPositionRecord,
@@ -25,6 +27,7 @@ function makePortfolio(overrides: Partial<ReconciliationPortfolioRecord> = {}): 
     userId: OWNER,
     currency: "INR",
     availableCashPaise: STARTING_CASH_PAISE - 3_000,
+    reservedCashPaise: 0,
     lastResetAt: null,
     createdAt: PORTFOLIO_CREATED_AT,
     ...overrides,
@@ -72,6 +75,7 @@ function makePosition(overrides: Partial<ReconciliationPositionRecord> = {}): Re
     exchange: "NSE",
     symbol: "RELIANCE",
     quantity: 3,
+    reservedQuantity: 0,
     createdAt: POSITION_CREATED_AT,
     ...overrides,
   };
@@ -96,11 +100,16 @@ function cleanRecords() {
     trades: [makeTrade()],
     positions: [makePosition()],
     claims: [makeClaim()],
+    backgroundJobs: [] as ReconciliationBackgroundJobRecord[],
+    alerts: [] as ReconciliationPriceAlertRecord[],
   };
 }
 
 function createFixture(
-  records: ReturnType<typeof cleanRecords> = cleanRecords(),
+  records: Omit<ReturnType<typeof cleanRecords>, "backgroundJobs" | "alerts"> & {
+    backgroundJobs?: ReconciliationBackgroundJobRecord[];
+    alerts?: ReconciliationPriceAlertRecord[];
+  } = cleanRecords(),
   options: { connected?: boolean } = {},
 ) {
   const dependencies = {
@@ -110,6 +119,8 @@ function createFixture(
     findTrades: async () => records.trades,
     findPositions: async () => records.positions,
     findIdempotencyRecords: async () => records.claims,
+    findBackgroundJobs: async () => records.backgroundJobs ?? [],
+    findPriceAlerts: async () => records.alerts ?? [],
     now: () => new Date(DETECTED_AT),
   };
   return { records, scan: createTradingReconciliationService(dependencies) };
@@ -308,6 +319,239 @@ test("detects missing, duplicate, and financially finalized idempotency associat
     findingsFor(inProgressExecution, CODES.IDEMPOTENCY_IN_PROGRESS_WITH_EXECUTION)[0]?.assessment,
     "inconclusive",
   );
+});
+
+test("keeps uncertain idempotency outcomes inconclusive and explicitly requires manual review", async () => {
+  const report = await createFixture({
+    ...cleanRecords(),
+    claims: [makeClaim({
+      status: "uncertain",
+      resultReference: undefined,
+      rejectionCode: undefined,
+      leaseExpiresAt: null,
+      finalizedAt: null,
+    })],
+  }).scan();
+  const finding = findingsFor(report, CODES.IDEMPOTENCY_UNCERTAIN_REQUIRES_MANUAL_REVIEW)[0];
+
+  assert.equal(finding?.assessment, "inconclusive");
+  assert.equal(finding?.comparisonConclusive, false);
+  assert.equal(finding?.manualReviewRecommended, true);
+  assert.equal(finding?.evidence.associatedOrderPresent, true);
+  assert.equal(finding?.evidence.associatedTradeCount, 1);
+  assert.equal(finding?.lifecycleState, "FILLED");
+  assert.deepEqual(finding?.recoveryEvidenceNeeded?.length, 5);
+  assert.equal(findingsFor(report, CODES.IDEMPOTENCY_STATE_FIELDS_INCONSISTENT).length, 0);
+});
+
+test("reports reconciliation-held conditional orders without treating them as resolved", async () => {
+  const report = await createFixture({
+    portfolios: [],
+    orders: [makeOrder({
+      status: "RECONCILIATION_REQUIRED",
+      filledQuantity: 0,
+      execution: undefined,
+      idempotencyRecordId: undefined,
+      reconciliationRequiredAt: DETECTED_AT,
+      orderType: "LIMIT",
+      limitPricePaise: 1_000,
+    })],
+    trades: [],
+    positions: [],
+    claims: [],
+    backgroundJobs: [{
+      _id: "job-1",
+      jobType: "ORDER_EVALUATION",
+      status: "DEAD_LETTERED",
+      relatedOrderId: "order-1",
+      payload: { orderId: "order-1" },
+    }],
+  }).scan();
+  const finding = findingsFor(report, CODES.ORDER_RECONCILIATION_REQUIRED)[0];
+
+  assert.equal(finding?.assessment, "inconclusive");
+  assert.equal(finding?.comparisonConclusive, false);
+  assert.equal(finding?.evidence.reconciliationTimestampValid, true);
+  assert.equal(finding?.lifecycleState, "RECONCILIATION_REQUIRED");
+  assert.equal(finding?.reservation?.amountPaise, 3_000);
+  assert.equal(finding?.reservation?.state, "retained");
+  assert.deepEqual(finding?.relatedJobIds, ["job-1"]);
+  assert.ok(finding?.recoveryEvidenceNeeded?.length);
+});
+
+test("reports dead-lettered order jobs whose order is missing", async () => {
+  const report = await createFixture({
+    portfolios: [],
+    orders: [],
+    trades: [],
+    positions: [],
+    claims: [],
+    backgroundJobs: [{
+      _id: "job-missing-order",
+      jobType: "ORDER_EVALUATION",
+      status: "DEAD_LETTERED",
+      relatedOrderId: "0123456789abcdef01234567",
+      lastErrorClass: "financial_outcome_unknown",
+      deadLetteredAt: DETECTED_AT,
+    }],
+  }).scan();
+
+  const finding = findingsFor(report, CODES.DEAD_LETTERED_ORDER_JOB_WITHOUT_ORDER)[0];
+  assert.equal(finding?.assessment, "inconclusive");
+  assert.equal(finding?.evidence.orderReferencePresent, true);
+});
+
+test("reports mismatched order references in a dead-lettered job", async () => {
+  const report = await createFixture({
+    portfolios: [],
+    orders: [],
+    trades: [],
+    positions: [],
+    claims: [],
+    backgroundJobs: [{
+      _id: "job-mismatched-order",
+      jobType: "ORDER_EVALUATION",
+      status: "DEAD_LETTERED",
+      relatedOrderId: "0123456789abcdef01234567",
+      payload: { orderId: "abcdefabcdefabcdefabcdef", event: {} },
+      lastErrorClass: "financial_outcome_unknown",
+      deadLetteredAt: DETECTED_AT,
+    }],
+  }).scan();
+
+  const finding = findingsFor(report, CODES.DEAD_LETTERED_ORDER_JOB_REFERENCE_MISMATCH)[0];
+  assert.equal(finding?.assessment, "inconclusive");
+  assert.equal(finding?.evidence.referencesMatch, false);
+});
+
+test("flags dead-lettered conditional jobs whose order remains pending", async () => {
+  const report = await createFixture({
+    portfolios: [],
+    orders: [makeOrder({
+      status: "PENDING",
+      filledQuantity: 0,
+      execution: undefined,
+      idempotencyRecordId: undefined,
+    })],
+    trades: [],
+    positions: [],
+    claims: [],
+    backgroundJobs: [{
+      _id: "job-1",
+      jobType: "ORDER_EVALUATION",
+      status: "DEAD_LETTERED",
+      relatedOrderId: "order-1",
+      lastErrorClass: "business_rule_failure",
+      deadLetteredAt: DETECTED_AT,
+    }],
+  }).scan();
+  const finding = findingsFor(report, CODES.DEAD_LETTERED_ORDER_JOB_WITH_PENDING_ORDER)[0];
+
+  assert.equal(finding?.assessment, "inconclusive");
+  assert.equal(finding?.evidence.jobType, "ORDER_EVALUATION");
+  assert.equal(finding?.evidence.lastErrorClass, "business_rule_failure");
+});
+
+test("reports dead-lettered alert work while its alert remains active", async () => {
+  const alertId = "0123456789abcdef01234567";
+  const report = await createFixture({
+    portfolios: [],
+    orders: [],
+    trades: [],
+    positions: [],
+    claims: [],
+    alerts: [{ _id: alertId, userId: OWNER, status: "ACTIVE" }],
+    backgroundJobs: [{
+      _id: "job-alert",
+      jobType: "PRICE_ALERT_EVALUATION",
+      status: "DEAD_LETTERED",
+      payload: { alertId, event: {} },
+      lastErrorClass: "retry_exhausted",
+      deadLetteredAt: DETECTED_AT,
+    }],
+  }).scan();
+  const finding = findingsFor(report, CODES.DEAD_LETTERED_ALERT_JOB_WITH_ACTIVE_ALERT)[0];
+
+  assert.equal(finding?.ownerId, OWNER);
+  assert.equal(finding?.assessment, "inconclusive");
+  assert.equal(finding?.entityIds.includes(alertId), true);
+});
+
+test("reports dead-lettered market events that did not finish bounded fanout", async () => {
+  const report = await createFixture({
+    portfolios: [],
+    orders: [],
+    trades: [],
+    positions: [],
+    claims: [],
+    backgroundJobs: [{
+      _id: "job-market-event",
+      jobType: "MARKET_DATA_EVENT",
+      status: "DEAD_LETTERED",
+      sourceEventId: "provider-event-1",
+      orderFanoutComplete: false,
+      alertFanoutComplete: true,
+      lastErrorClass: "retry_exhausted",
+      deadLetteredAt: DETECTED_AT,
+    }],
+  }).scan();
+  const finding = findingsFor(report, CODES.DEAD_LETTERED_MARKET_EVENT_WITH_INCOMPLETE_FANOUT)[0];
+
+  assert.equal(finding?.assessment, "inconclusive");
+  assert.equal(finding?.evidence.orderFanoutComplete, false);
+  assert.equal(finding?.evidence.alertFanoutComplete, true);
+});
+
+test("reconciles reserved cash separately from total cash and active BUY reservations", async () => {
+  const report = await createFixture({
+    portfolios: [makePortfolio({
+      availableCashPaise: STARTING_CASH_PAISE - 4_000,
+      reservedCashPaise: 1_000,
+    })],
+    orders: [
+      makeOrder(),
+      makeOrder({
+        _id: "order-pending-buy",
+        side: "BUY",
+        orderType: "LIMIT",
+        quantity: 1,
+        filledQuantity: 0,
+        limitPricePaise: 1_000,
+        status: "PENDING",
+        execution: undefined,
+        idempotencyRecordId: undefined,
+      }),
+    ],
+    trades: [makeTrade()],
+    positions: [makePosition()],
+    claims: [makeClaim()],
+  }).scan();
+
+  assert.equal(findingsFor(report, CODES.PORTFOLIO_CASH_MISMATCH).length, 0);
+  assert.equal(findingsFor(report, CODES.PORTFOLIO_RESERVED_CASH_MISMATCH).length, 0);
+});
+
+test("detects reserved-share totals that differ from active SELL orders", async () => {
+  const report = await createFixture({
+    ...cleanRecords(),
+    positions: [makePosition({ reservedQuantity: 1 })],
+    orders: [
+      makeOrder(),
+      makeOrder({
+        _id: "order-pending-sell",
+        side: "SELL",
+        orderType: "LIMIT",
+        quantity: 2,
+        filledQuantity: 0,
+        limitPricePaise: 1_500,
+        status: "PENDING",
+        execution: undefined,
+        idempotencyRecordId: undefined,
+      }),
+    ],
+  }).scan();
+
+  assert.equal(findingsFor(report, CODES.POSITION_RESERVED_SHARES_MISMATCH).length, 1);
 });
 
 test("findings are stable, timestamped, minimized, and scans do not mutate fixture records", async () => {

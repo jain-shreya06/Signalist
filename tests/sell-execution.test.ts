@@ -202,6 +202,9 @@ function createFixture(options: FixtureOptions = {}) {
         .filter((candidate) => candidate.userId === userId)
         .map((candidate) => ({ ...candidate }) as PositionDocument);
     },
+    findForUserReadOnly: async (userId) => [...state.positions.values()]
+      .filter((candidate) => candidate.userId === userId)
+      .map((candidate) => ({ ...candidate }) as PositionDocument),
     create: async (identity, next, session) => {
       checkSession(session);
       const row = { ...identity, ...next } as TestPosition;

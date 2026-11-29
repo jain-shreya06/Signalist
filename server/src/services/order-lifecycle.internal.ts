@@ -7,12 +7,25 @@ export type OrderLifecycleFillInput = Readonly<{
   eligibility: unknown;
 }>;
 
+export type ConditionalOrderLifecycleFillInput = Readonly<{
+  orderId: unknown;
+  orderType: unknown;
+  event: unknown;
+  executedAt: unknown;
+}>;
+
 type FillOperation = (
   input: OrderLifecycleFillInput,
   session: ClientSession,
 ) => Promise<OrderLifecycleExecutionResult>;
 
+type ConditionalFillOperation = (
+  input: ConditionalOrderLifecycleFillInput,
+  session: ClientSession,
+) => Promise<OrderLifecycleExecutionResult>;
+
 const fillOperations = new WeakMap<object, FillOperation>();
+const conditionalFillOperations = new WeakMap<object, ConditionalFillOperation>();
 
 export function registerOrderLifecycleFillOperation(
   service: object,
@@ -27,6 +40,23 @@ export async function fillPendingOrderForCoordinatedExecution(
   session: ClientSession,
 ): Promise<OrderLifecycleExecutionResult> {
   const operation = fillOperations.get(service);
+  if (!operation) return { kind: "persistence_failure" };
+  return operation(input, session);
+}
+
+export function registerOrderLifecycleConditionalFillOperation(
+  service: object,
+  operation: ConditionalFillOperation,
+): void {
+  conditionalFillOperations.set(service, operation);
+}
+
+export async function fillPendingConditionalOrderForBackgroundProcessing(
+  service: object,
+  input: ConditionalOrderLifecycleFillInput,
+  session: ClientSession,
+): Promise<OrderLifecycleExecutionResult> {
+  const operation = conditionalFillOperations.get(service);
   if (!operation) return { kind: "persistence_failure" };
   return operation(input, session);
 }

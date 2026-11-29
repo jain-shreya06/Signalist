@@ -71,6 +71,23 @@ function createConfiguration(
   };
 }
 
+test("Finnhub capability descriptor reflects mapped exchange and verified configuration scope", () => {
+  const adapter = createFinnhubAdapter(createConfiguration(), async () => new Response());
+
+  assert.deepEqual(adapter.capabilities, {
+    providerAvailability: "configured",
+    entitlement: "operator_attested",
+    quotes: "conditionally_available",
+    candles: "conditionally_available",
+    streaming: "unsupported",
+    nse: "conditionally_available",
+    bse: "unsupported",
+    instrumentMapping: "explicit_per_instrument",
+    sourceTimestamp: "provider_timestamp",
+    marketDepth: "unsupported",
+  });
+});
+
 test("Finnhub quote response normalizes with explicit timestamp, mode, volume and mapping", () => {
   const result = normalizeFinnhubQuote(
     { exchange: "NSE", symbol: "RELIANCE" },

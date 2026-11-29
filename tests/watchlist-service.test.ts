@@ -114,6 +114,27 @@ test("instrument add/remove uses exchange plus canonical symbol and records stab
   assert.equal(detail.success && detail.value.instruments[0]?.exchange, "BSE");
 });
 
+test("watchlist instrument lookup deduplicates persisted exchange identities and signals committed mutations", async () => {
+  const fixture = createWatchlistFixture();
+  const changedUsers: string[] = [];
+  const service = createWatchlistService(fixture.repository, () => new Date(NOW), (userId) => changedUsers.push(userId));
+  const created = await service.create("user-a", "Streaming set");
+  assert.equal(created.success, true);
+  if (!created.success) return;
+
+  await service.addInstrument("user-a", created.value.id, { exchange: "NSE", symbol: "RELIANCE" });
+  await service.addInstrument("user-a", created.value.id, { exchange: "BSE", symbol: "RELIANCE" });
+  const identities = await service.listInstrumentIdentities("user-a");
+  assert.deepEqual(identities, {
+    success: true,
+    value: [
+      { exchange: "NSE", symbol: "RELIANCE" },
+      { exchange: "BSE", symbol: "RELIANCE" },
+    ],
+  });
+  assert.deepEqual(changedUsers, ["user-a", "user-a", "user-a"]);
+});
+
 test("atomic repository contract reports only one concurrent duplicate creation as successful", async () => {
   const { service } = createServiceFixture();
   const results = await Promise.all([

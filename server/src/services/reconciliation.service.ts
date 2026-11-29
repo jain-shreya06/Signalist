@@ -10,7 +10,9 @@ import {
 } from "../domain/trading-validation.js";
 import { Order } from "../models/order.model.js";
 import { OrderIdempotencyRecordModel } from "../models/order-idempotency.model.js";
+import { BackgroundJob } from "../models/background-job.model.js";
 import { Portfolio } from "../models/portfolio.model.js";
+import { PriceAlert } from "../models/price-alert.model.js";
 import { Position } from "../models/position.model.js";
 import { Trade } from "../models/trade.model.js";
 import { STARTING_CASH_PAISE } from "./portfolio-initialization.service.js";
@@ -38,7 +40,22 @@ export const RECONCILIATION_FINDING_CODES = {
   IDEMPOTENCY_REJECTED_ASSOCIATION_INCONSISTENT: "IDEMPOTENCY_REJECTED_ASSOCIATION_INCONSISTENT",
   IDEMPOTENCY_IN_PROGRESS_WITHOUT_ORDER: "IDEMPOTENCY_IN_PROGRESS_WITHOUT_ORDER",
   IDEMPOTENCY_IN_PROGRESS_WITH_EXECUTION: "IDEMPOTENCY_IN_PROGRESS_WITH_EXECUTION",
+  IDEMPOTENCY_UNCERTAIN_REQUIRES_MANUAL_REVIEW: "IDEMPOTENCY_UNCERTAIN_REQUIRES_MANUAL_REVIEW",
   IDEMPOTENCY_STATE_FIELDS_INCONSISTENT: "IDEMPOTENCY_STATE_FIELDS_INCONSISTENT",
+  ORDER_RECONCILIATION_REQUIRED: "ORDER_RECONCILIATION_REQUIRED",
+  DEAD_LETTERED_ORDER_JOB_WITH_PENDING_ORDER: "DEAD_LETTERED_ORDER_JOB_WITH_PENDING_ORDER",
+  DEAD_LETTERED_ORDER_JOB_WITHOUT_ORDER: "DEAD_LETTERED_ORDER_JOB_WITHOUT_ORDER",
+  DEAD_LETTERED_ORDER_JOB_REFERENCE_MISMATCH: "DEAD_LETTERED_ORDER_JOB_REFERENCE_MISMATCH",
+  DEAD_LETTERED_ORDER_JOB_WITH_RECONCILIATION_REQUIRED_ORDER: "DEAD_LETTERED_ORDER_JOB_WITH_RECONCILIATION_REQUIRED_ORDER",
+  DEAD_LETTERED_ALERT_JOB_WITH_ACTIVE_ALERT: "DEAD_LETTERED_ALERT_JOB_WITH_ACTIVE_ALERT",
+  DEAD_LETTERED_ALERT_JOB_WITHOUT_ALERT: "DEAD_LETTERED_ALERT_JOB_WITHOUT_ALERT",
+  DEAD_LETTERED_MARKET_EVENT_WITH_INCOMPLETE_FANOUT: "DEAD_LETTERED_MARKET_EVENT_WITH_INCOMPLETE_FANOUT",
+  ORDER_RESERVATION_INVALID: "ORDER_RESERVATION_INVALID",
+  PORTFOLIO_RESERVED_CASH_MISMATCH: "PORTFOLIO_RESERVED_CASH_MISMATCH",
+  PORTFOLIO_RESERVED_CASH_UNRECONCILABLE: "PORTFOLIO_RESERVED_CASH_UNRECONCILABLE",
+  POSITION_RESERVED_QUANTITY_INVALID: "POSITION_RESERVED_QUANTITY_INVALID",
+  POSITION_RESERVED_SHARES_MISMATCH: "POSITION_RESERVED_SHARES_MISMATCH",
+  POSITION_RESERVED_SHARES_UNRECONCILABLE: "POSITION_RESERVED_SHARES_UNRECONCILABLE",
   POSITION_IDENTITY_INVALID: "POSITION_IDENTITY_INVALID",
   POSITION_DUPLICATE_IDENTITY: "POSITION_DUPLICATE_IDENTITY",
   POSITION_QUANTITY_INVALID: "POSITION_QUANTITY_INVALID",
@@ -57,6 +74,8 @@ export type ReconciliationCategory =
   | "identity"
   | "order_trade"
   | "idempotency"
+  | "background_processing"
+  | "reservation"
   | "position_quantity"
   | "portfolio_cash";
 export type ReconciliationEntityType =
@@ -64,6 +83,8 @@ export type ReconciliationEntityType =
   | "order"
   | "trade"
   | "position"
+  | "price_alert"
+  | "background_job"
   | "idempotency_claim"
   | "multiple";
 
@@ -80,6 +101,15 @@ export type ReconciliationFinding = Readonly<{
   assessment: ReconciliationAssessment;
   comparisonConclusive: boolean;
   manualReviewRecommended: boolean;
+  lifecycleState?: string | null;
+  relatedJobIds?: readonly string[];
+  reservation?: Readonly<{
+    kind: "cash" | "shares";
+    amountPaise: number | null;
+    quantity: number | null;
+    state: "retained" | "unknown";
+  }> | null;
+  recoveryEvidenceNeeded?: readonly string[];
 }>;
 
 type ScanRecord = Readonly<{
@@ -91,6 +121,7 @@ type ScanRecord = Readonly<{
 export type ReconciliationPortfolioRecord = ScanRecord & Readonly<{
   currency?: unknown;
   availableCashPaise?: unknown;
+  reservedCashPaise?: unknown;
   lastResetAt?: unknown;
 }>;
 
@@ -98,10 +129,14 @@ export type ReconciliationOrderRecord = ScanRecord & Readonly<{
   exchange?: unknown;
   symbol?: unknown;
   side?: unknown;
+  orderType?: unknown;
   quantity?: unknown;
+  limitPricePaise?: unknown;
   filledQuantity?: unknown;
   status?: unknown;
+  bracketRole?: unknown;
   rejectionCode?: unknown;
+  reconciliationRequiredAt?: unknown;
   execution?: Readonly<{ executionPricePaise?: unknown }> | null;
   idempotencyRecordId?: unknown;
 }>;
@@ -121,13 +156,31 @@ export type ReconciliationPositionRecord = ScanRecord & Readonly<{
   exchange?: unknown;
   symbol?: unknown;
   quantity?: unknown;
+  reservedQuantity?: unknown;
 }>;
 
 export type ReconciliationIdempotencyRecord = ScanRecord & Readonly<{
   status?: unknown;
   resultReference?: unknown;
   rejectionCode?: unknown;
+  leaseExpiresAt?: unknown;
   finalizedAt?: unknown;
+}>;
+
+export type ReconciliationBackgroundJobRecord = ScanRecord & Readonly<{
+  jobType?: unknown;
+  status?: unknown;
+  relatedOrderId?: unknown;
+  sourceEventId?: unknown;
+  payload?: unknown;
+  orderFanoutComplete?: unknown;
+  alertFanoutComplete?: unknown;
+  lastErrorClass?: unknown;
+  deadLetteredAt?: unknown;
+}>;
+
+export type ReconciliationPriceAlertRecord = ScanRecord & Readonly<{
+  status?: unknown;
 }>;
 
 export type ReconciliationDependencies = Readonly<{
@@ -137,6 +190,8 @@ export type ReconciliationDependencies = Readonly<{
   findTrades: () => Promise<readonly ReconciliationTradeRecord[]>;
   findPositions: () => Promise<readonly ReconciliationPositionRecord[]>;
   findIdempotencyRecords: () => Promise<readonly ReconciliationIdempotencyRecord[]>;
+  findBackgroundJobs: () => Promise<readonly ReconciliationBackgroundJobRecord[]>;
+  findPriceAlerts: () => Promise<readonly ReconciliationPriceAlertRecord[]>;
   now: () => Date;
 }>;
 
@@ -160,6 +215,7 @@ export class ReconciliationUnavailableError extends Error {
 
 const NON_ATOMIC_SCAN_DETAILS =
   "Collections are read independently without a snapshot transaction; concurrent trading may produce transient cross-record findings.";
+const MAX_SAFE_INTEGER_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
 function idString(value: unknown): string | null {
   if (typeof value === "string") return value.length > 0 ? value : null;
@@ -178,6 +234,12 @@ function validOwner(value: unknown): value is string {
 
 function validDate(value: unknown): value is Date {
   return value instanceof Date && Number.isSafeInteger(value.getTime());
+}
+
+function priceAlertIdFromPayload(value: unknown): string | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const alertId = (value as Record<string, unknown>).alertId;
+  return typeof alertId === "string" && /^[a-f\d]{24}$/i.test(alertId) ? alertId : null;
 }
 
 function normalizedExchange(value: unknown): Exchange | null {
@@ -232,6 +294,10 @@ function findingOptions(input: {
   evidence?: Readonly<Record<string, string | number | boolean | null>>;
   assessment?: ReconciliationAssessment;
   comparisonConclusive?: boolean;
+  lifecycleState?: string | null;
+  relatedJobIds?: readonly string[];
+  reservation?: ReconciliationFinding["reservation"];
+  recoveryEvidenceNeeded?: readonly string[];
 }): Omit<ReconciliationFinding, "detectedAt"> {
   const ownerId = validOwner(input.ownerId) ? { ownerId: input.ownerId } : {};
   return {
@@ -246,6 +312,49 @@ function findingOptions(input: {
     assessment: input.assessment ?? "detected",
     comparisonConclusive: input.comparisonConclusive ?? false,
     manualReviewRecommended: true,
+    ...(input.lifecycleState === undefined ? {} : { lifecycleState: input.lifecycleState }),
+    ...(input.relatedJobIds === undefined ? {} : { relatedJobIds: [...new Set(input.relatedJobIds)].sort() }),
+    ...(input.reservation === undefined ? {} : { reservation: input.reservation }),
+    ...(input.recoveryEvidenceNeeded === undefined ? {} : {
+      recoveryEvidenceNeeded: [...input.recoveryEvidenceNeeded],
+    }),
+  };
+}
+
+const RECOVERY_EVIDENCE_NEEDED = [
+  "Authoritative order status, quantity, and execution provenance",
+  "Matching Trade records and their unique order/fill references",
+  "Portfolio cash and Position quantities, including reserved balances",
+  "Idempotency claim state and associated operation reference",
+  "Related queue job state, source event identity, and safe error summary",
+] as const;
+
+function reservationContext(order: ReconciliationOrderRecord | undefined): ReconciliationFinding["reservation"] {
+  if (!order || (order.status !== "PENDING" && order.status !== "RECONCILIATION_REQUIRED")) return null;
+  if (order.bracketRole === "TAKE_PROFIT" || order.bracketRole === "STOP_LOSS") return null;
+  if (
+    order.orderType === "LIMIT" && order.side === "BUY" &&
+    isPositiveSafeInteger(order.quantity) && isPositiveSafeInteger(order.limitPricePaise)
+  ) {
+    const amount = BigInt(order.quantity) * BigInt(order.limitPricePaise);
+    return {
+      kind: "cash",
+      amountPaise: amount <= MAX_SAFE_INTEGER_BIGINT ? Number(amount) : null,
+      quantity: null,
+      state: "retained",
+    };
+  }
+  if (
+    (order.orderType === "LIMIT" || order.orderType === "STOP_LOSS") &&
+    order.side === "SELL" && isPositiveSafeInteger(order.quantity)
+  ) {
+    return { kind: "shares", amountPaise: null, quantity: order.quantity, state: "retained" };
+  }
+  return {
+    kind: order.side === "BUY" ? "cash" : "shares",
+    amountPaise: null,
+    quantity: null,
+    state: "unknown",
   };
 }
 
@@ -285,12 +394,14 @@ export function createTradingReconciliationService(dependencies: ReconciliationD
     const startedAt = dependencies.now();
     if (!validDate(startedAt)) throw new TypeError("Reconciliation clock must return a valid Date.");
 
-    const [portfolios, orders, trades, positions, claims] = await Promise.all([
+    const [portfolios, orders, trades, positions, claims, backgroundJobs, alerts] = await Promise.all([
       dependencies.findPortfolios(),
       dependencies.findOrders(),
       dependencies.findTrades(),
       dependencies.findPositions(),
       dependencies.findIdempotencyRecords(),
+      dependencies.findBackgroundJobs(),
+      dependencies.findPriceAlerts(),
     ]);
     const detectedAt = new Date(startedAt.getTime());
     const findings: ReconciliationFinding[] = [];
@@ -299,9 +410,68 @@ export function createTradingReconciliationService(dependencies: ReconciliationD
     };
 
     const ordersById = new Map<string, ReconciliationOrderRecord>();
+    const alertsById = new Map<string, ReconciliationPriceAlertRecord>();
+    const expectedReservedCashByOwner = new Map<string, bigint>();
+    const expectedReservedSharesByIdentity = new Map<string, bigint>();
+    const reservedShareOrderIdsByIdentity = new Map<string, string[]>();
+    const reservationOwnersIncomplete = new Set<string>();
+    const reservationIdentitiesIncomplete = new Set<string>();
+    const orderHasReservation = (order: ReconciliationOrderRecord): boolean =>
+      order.status === "PENDING" || order.status === "RECONCILIATION_REQUIRED";
     for (const order of orders) {
       const orderId = idString(order._id);
       if (orderId) ordersById.set(orderId, order);
+    }
+    const jobsByOrderId = new Map<string, string[]>();
+    for (const job of backgroundJobs) {
+      const jobId = idString(job._id);
+      if (!jobId) continue;
+      const payloadOrderId = typeof job.payload === "object" && job.payload !== null && !Array.isArray(job.payload)
+        ? (job.payload as Record<string, unknown>).orderId
+        : undefined;
+      const orderReferences = new Set([
+        typeof job.relatedOrderId === "string" ? job.relatedOrderId : null,
+        typeof payloadOrderId === "string" ? payloadOrderId : null,
+      ].filter((value): value is string => value !== null));
+      for (const orderId of orderReferences) {
+        const jobIds = jobsByOrderId.get(orderId) ?? [];
+        jobIds.push(jobId);
+        jobsByOrderId.set(orderId, jobIds);
+      }
+    }
+    const relatedJobsForOrders = (orderIds: readonly string[]): string[] =>
+      [...new Set(orderIds.flatMap((orderId) => jobsByOrderId.get(orderId) ?? []))].sort();
+    const lifecycleForOrders = (orderIds: readonly string[]): string | null => {
+      const states = [...new Set(orderIds.flatMap((orderId) => {
+        const order = ordersById.get(orderId);
+        return typeof order?.status === "string" ? [order.status] : [];
+      }))].sort();
+      return states.length === 0 ? null : states.join(",");
+    };
+    const invalidReservation = (order: ReconciliationOrderRecord, reason: string): void => {
+      const orderId = idString(order._id);
+      const ownerId = validOwner(order.userId) ? order.userId : undefined;
+      if (ownerId) reservationOwnersIncomplete.add(ownerId);
+      const identity = identityKey(order);
+      if (identity) reservationIdentitiesIncomplete.add(identity);
+      addFinding({
+        code: RECONCILIATION_FINDING_CODES.ORDER_RESERVATION_INVALID,
+        severity: "error",
+        category: "reservation",
+        entityType: "order",
+        entityIds: [idString(order._id)],
+        ownerId,
+        description: "An active conditional order has reservation data that cannot be safely reconciled.",
+        evidence: { reason },
+        assessment: "inconclusive",
+        lifecycleState: typeof order.status === "string" ? order.status : "invalid",
+        relatedJobIds: orderId ? jobsByOrderId.get(orderId) ?? [] : [],
+        reservation: reservationContext(order),
+        recoveryEvidenceNeeded: RECOVERY_EVIDENCE_NEEDED,
+      });
+    };
+    for (const order of orders) {
+      const orderId = idString(order._id);
       if (!validOwner(order.userId)) {
         addFinding({
           code: RECONCILIATION_FINDING_CODES.FINANCIAL_OWNER_ID_INVALID,
@@ -339,6 +509,241 @@ export function createTradingReconciliationService(dependencies: ReconciliationD
             filledQuantity: isNonNegativeSafeInteger(order.filledQuantity) ? order.filledQuantity : null,
           },
           comparisonConclusive: true,
+        });
+      }
+      if (order.status === "RECONCILIATION_REQUIRED") {
+        addFinding({
+          code: RECONCILIATION_FINDING_CODES.ORDER_RECONCILIATION_REQUIRED,
+          severity: "error",
+          category: "order_trade",
+          entityType: "order",
+          entityIds: [orderId],
+          ownerId: order.userId,
+          description: "Conditional order is held for manual financial reconciliation; this read-only scan does not authorize replay or reservation release.",
+          evidence: {
+            reconciliationTimestampValid: validDate(order.reconciliationRequiredAt),
+          },
+          assessment: "inconclusive",
+          comparisonConclusive: false,
+          lifecycleState: "RECONCILIATION_REQUIRED",
+          relatedJobIds: orderId ? jobsByOrderId.get(orderId) ?? [] : [],
+          reservation: reservationContext(order),
+          recoveryEvidenceNeeded: RECOVERY_EVIDENCE_NEEDED,
+        });
+      }
+
+      if (!orderHasReservation(order) || order.bracketRole === "TAKE_PROFIT" || order.bracketRole === "STOP_LOSS") {
+        continue;
+      }
+      if (order.orderType !== "LIMIT" && order.orderType !== "STOP_LOSS") {
+        invalidReservation(order, "unsupported_active_order_type");
+        continue;
+      }
+      if (!validOwner(order.userId) || !isPositiveSafeInteger(order.quantity)) {
+        invalidReservation(order, "owner_or_quantity_invalid");
+        continue;
+      }
+      if (order.orderType === "LIMIT" && order.side === "BUY") {
+        if (!isPositiveSafeInteger(order.limitPricePaise)) {
+          invalidReservation(order, "limit_price_invalid");
+          continue;
+        }
+        const amount = BigInt(order.quantity) * BigInt(order.limitPricePaise);
+        if (amount > MAX_SAFE_INTEGER_BIGINT) {
+          invalidReservation(order, "cash_reservation_outside_safe_range");
+          continue;
+        }
+        const total = (expectedReservedCashByOwner.get(order.userId) ?? 0n) + amount;
+        if (total > MAX_SAFE_INTEGER_BIGINT) {
+          invalidReservation(order, "aggregate_cash_reservation_outside_safe_range");
+        }
+        expectedReservedCashByOwner.set(
+          order.userId,
+          total,
+        );
+        continue;
+      }
+      if (
+        (order.orderType === "LIMIT" || order.orderType === "STOP_LOSS") &&
+        order.side === "SELL"
+      ) {
+        const identity = identityKey(order);
+        if (!identity) {
+          invalidReservation(order, "instrument_identity_invalid");
+          continue;
+        }
+        const total =
+          (expectedReservedSharesByIdentity.get(identity) ?? 0n) + BigInt(order.quantity);
+        if (total > MAX_SAFE_INTEGER_BIGINT) {
+          invalidReservation(order, "aggregate_share_reservation_outside_safe_range");
+        }
+        expectedReservedSharesByIdentity.set(identity, total);
+        const orderIds = reservedShareOrderIdsByIdentity.get(identity) ?? [];
+        if (orderId) orderIds.push(orderId);
+        reservedShareOrderIdsByIdentity.set(identity, orderIds);
+        continue;
+      }
+      invalidReservation(order, "side_not_supported_for_order_type");
+    }
+
+    for (const alert of alerts) {
+      const alertId = idString(alert._id);
+      if (alertId) alertsById.set(alertId.toLowerCase(), alert);
+    }
+
+    for (const job of backgroundJobs) {
+      if (job.status !== "DEAD_LETTERED") continue;
+      const jobId = idString(job._id);
+      if (job.jobType === "ORDER_EVALUATION" || job.jobType === "ORDER_EXPIRY") {
+        const relatedOrderId = typeof job.relatedOrderId === "string" ? job.relatedOrderId : null;
+        const payloadOrderId = typeof job.payload === "object" && job.payload !== null && !Array.isArray(job.payload)
+          ? (job.payload as Record<string, unknown>).orderId
+          : undefined;
+        if (typeof payloadOrderId === "string" && relatedOrderId !== null && payloadOrderId !== relatedOrderId) {
+          addFinding({
+            code: RECONCILIATION_FINDING_CODES.DEAD_LETTERED_ORDER_JOB_REFERENCE_MISMATCH,
+            severity: "error",
+            category: "background_processing",
+            entityType: "background_job",
+            entityIds: [jobId],
+            description: "A dead-lettered order job's payload and related-order references disagree.",
+            evidence: {
+              relatedOrderReferencePresent: true,
+              payloadOrderReferencePresent: true,
+              referencesMatch: false,
+              lastErrorClass: typeof job.lastErrorClass === "string" ? job.lastErrorClass : null,
+            },
+            assessment: "inconclusive",
+            comparisonConclusive: false,
+            lifecycleState: null,
+            relatedJobIds: jobId ? [jobId] : [],
+            reservation: null,
+            recoveryEvidenceNeeded: RECOVERY_EVIDENCE_NEEDED,
+          });
+          continue;
+        }
+        const orderId = relatedOrderId ?? (typeof payloadOrderId === "string" ? payloadOrderId : null);
+        const associatedOrder = orderId ? ordersById.get(orderId) : undefined;
+        if (!associatedOrder) {
+          addFinding({
+            code: RECONCILIATION_FINDING_CODES.DEAD_LETTERED_ORDER_JOB_WITHOUT_ORDER,
+            severity: "error",
+            category: "background_processing",
+            entityType: "background_job",
+            entityIds: [jobId],
+            description: "A dead-lettered order job has no associated Order in the reconciliation scan.",
+            evidence: {
+              orderReferencePresent: orderId !== null,
+              lastErrorClass: typeof job.lastErrorClass === "string" ? job.lastErrorClass : null,
+              deadLetteredAtValid: validDate(job.deadLetteredAt),
+            },
+            assessment: "inconclusive",
+            comparisonConclusive: false,
+            lifecycleState: null,
+            relatedJobIds: jobId ? [jobId] : [],
+            reservation: null,
+            recoveryEvidenceNeeded: RECOVERY_EVIDENCE_NEEDED,
+          });
+        } else if (associatedOrder.status === "PENDING") {
+          addFinding({
+            code: RECONCILIATION_FINDING_CODES.DEAD_LETTERED_ORDER_JOB_WITH_PENDING_ORDER,
+            severity: "error",
+            category: "order_trade",
+            entityType: "multiple",
+            entityIds: [jobId, orderId],
+            ownerId: associatedOrder.userId,
+            description: "A dead-lettered order job is linked to a still-pending conditional order; inspect authoritative records before replay or reservation release.",
+            evidence: {
+              jobType: job.jobType,
+              lastErrorClass: typeof job.lastErrorClass === "string" ? job.lastErrorClass : null,
+              deadLetteredAtValid: validDate(job.deadLetteredAt),
+            },
+            assessment: "inconclusive",
+            comparisonConclusive: false,
+            lifecycleState: typeof associatedOrder.status === "string" ? associatedOrder.status : null,
+            relatedJobIds: [...(jobId ? [jobId] : []), ...(jobsByOrderId.get(orderId) ?? [])],
+            reservation: reservationContext(associatedOrder),
+            recoveryEvidenceNeeded: RECOVERY_EVIDENCE_NEEDED,
+          });
+        } else if (associatedOrder.status === "RECONCILIATION_REQUIRED") {
+          addFinding({
+            code: RECONCILIATION_FINDING_CODES.DEAD_LETTERED_ORDER_JOB_WITH_RECONCILIATION_REQUIRED_ORDER,
+            severity: "error",
+            category: "background_processing",
+            entityType: "multiple",
+            entityIds: [jobId, orderId],
+            ownerId: associatedOrder.userId,
+            description: "A dead-lettered order job is linked to an order already held for financial reconciliation.",
+            evidence: {
+              jobType: job.jobType,
+              lastErrorClass: typeof job.lastErrorClass === "string" ? job.lastErrorClass : null,
+              deadLetteredAtValid: validDate(job.deadLetteredAt),
+            },
+            assessment: "inconclusive",
+            comparisonConclusive: false,
+            lifecycleState: typeof associatedOrder.status === "string" ? associatedOrder.status : null,
+            relatedJobIds: [...(jobId ? [jobId] : []), ...(jobsByOrderId.get(orderId) ?? [])],
+            reservation: reservationContext(associatedOrder),
+            recoveryEvidenceNeeded: RECOVERY_EVIDENCE_NEEDED,
+          });
+        }
+      } else if (job.jobType === "PRICE_ALERT_EVALUATION") {
+        const alertId = priceAlertIdFromPayload(job.payload);
+        const associatedAlert = alertId ? alertsById.get(alertId.toLowerCase()) : undefined;
+        if (!associatedAlert) {
+          addFinding({
+            code: RECONCILIATION_FINDING_CODES.DEAD_LETTERED_ALERT_JOB_WITHOUT_ALERT,
+            severity: "error",
+            category: "background_processing",
+            entityType: "background_job",
+            entityIds: [jobId],
+            description: "A dead-lettered price-alert job has no valid associated alert in the scan.",
+            evidence: {
+              alertReferenceValid: alertId !== null,
+              lastErrorClass: typeof job.lastErrorClass === "string" ? job.lastErrorClass : null,
+              deadLetteredAtValid: validDate(job.deadLetteredAt),
+            },
+            assessment: "inconclusive",
+            comparisonConclusive: false,
+          });
+        } else if (associatedAlert.status === "ACTIVE") {
+          addFinding({
+            code: RECONCILIATION_FINDING_CODES.DEAD_LETTERED_ALERT_JOB_WITH_ACTIVE_ALERT,
+            severity: "error",
+            category: "background_processing",
+            entityType: "multiple",
+            entityIds: [jobId, alertId],
+            ownerId: associatedAlert.userId,
+            description: "A dead-lettered price-alert evaluation is linked to an active alert; the missed event is not automatically replayed.",
+            evidence: {
+              alertStatus: "ACTIVE",
+              lastErrorClass: typeof job.lastErrorClass === "string" ? job.lastErrorClass : null,
+              deadLetteredAtValid: validDate(job.deadLetteredAt),
+            },
+            assessment: "inconclusive",
+            comparisonConclusive: false,
+          });
+        }
+      } else if (
+        job.jobType === "MARKET_DATA_EVENT" &&
+        (job.orderFanoutComplete !== true || job.alertFanoutComplete !== true)
+      ) {
+        addFinding({
+          code: RECONCILIATION_FINDING_CODES.DEAD_LETTERED_MARKET_EVENT_WITH_INCOMPLETE_FANOUT,
+          severity: "error",
+          category: "background_processing",
+          entityType: "background_job",
+          entityIds: [jobId],
+          description: "A durable market-data event was dead-lettered before all bounded fanout pages were acknowledged; no automatic replay is authorized.",
+          evidence: {
+            orderFanoutComplete: job.orderFanoutComplete === true,
+            alertFanoutComplete: job.alertFanoutComplete === true,
+            sourceEventIdPresent: typeof job.sourceEventId === "string" && job.sourceEventId.length > 0,
+            lastErrorClass: typeof job.lastErrorClass === "string" ? job.lastErrorClass : null,
+            deadLetteredAtValid: validDate(job.deadLetteredAt),
+          },
+          assessment: "inconclusive",
+          comparisonConclusive: false,
         });
       }
     }
@@ -660,7 +1065,12 @@ export function createTradingReconciliationService(dependencies: ReconciliationD
             ? typeof resultReference === "string" && claim.rejectionCode === undefined && validDate(claim.finalizedAt)
             : status === "rejected"
               ? typeof claim.rejectionCode === "string" && resultReference === null && validDate(claim.finalizedAt)
-              : false;
+              : status === "uncertain"
+                ? (claim.resultReference === undefined || claim.resultReference === null) &&
+                  (claim.rejectionCode === undefined || claim.rejectionCode === null) &&
+                  (claim.leaseExpiresAt === undefined || claim.leaseExpiresAt === null) &&
+                  (claim.finalizedAt === undefined || claim.finalizedAt === null)
+                : false;
       if (!stateFieldsConsistent) {
         addFinding({
           code: RECONCILIATION_FINDING_CODES.IDEMPOTENCY_STATE_FIELDS_INCONSISTENT,
@@ -751,6 +1161,29 @@ export function createTradingReconciliationService(dependencies: ReconciliationD
             assessment: "inconclusive",
           });
         }
+      } else if (status === "uncertain") {
+        const associatedOrderId = idString(associatedOrder?._id);
+        const associatedTrades = associatedOrderId ? tradesByOrderId.get(associatedOrderId) ?? [] : [];
+        addFinding({
+          code: RECONCILIATION_FINDING_CODES.IDEMPOTENCY_UNCERTAIN_REQUIRES_MANUAL_REVIEW,
+          severity: "error",
+          category: "idempotency",
+          entityType: associatedOrder ? "multiple" : "idempotency_claim",
+          entityIds: [claimId, associatedOrderId, ...associatedTrades.map((trade) => idString(trade._id))],
+          ownerId: claim.userId,
+          description: "Uncertain financial outcome must be reconciled against authoritative Order, Trade, reservation, and portfolio records; this scan does not authorize replay or mutation.",
+          evidence: {
+            associatedOrderPresent: associatedOrder !== undefined,
+            associatedOrderStatus: typeof associatedOrder?.status === "string" ? associatedOrder.status : null,
+            associatedTradeCount: associatedTrades.length,
+          },
+          assessment: "inconclusive",
+          comparisonConclusive: false,
+          lifecycleState: typeof associatedOrder?.status === "string" ? associatedOrder.status : null,
+          relatedJobIds: associatedOrderId ? jobsByOrderId.get(associatedOrderId) ?? [] : [],
+          reservation: reservationContext(associatedOrder),
+          recoveryEvidenceNeeded: RECOVERY_EVIDENCE_NEEDED,
+        });
       }
     }
     for (const [resultReference, referencedClaims] of claimsByResultReference) {
@@ -807,6 +1240,24 @@ export function createTradingReconciliationService(dependencies: ReconciliationD
           description: "Position quantity is not a positive safe integer.",
           evidence: { quantityValid: false },
           comparisonConclusive: true,
+        });
+      }
+      if (!isNonNegativeSafeInteger(position.reservedQuantity) ||
+        (isPositiveSafeInteger(position.quantity) && (position.reservedQuantity as number) > position.quantity)) {
+        addFinding({
+          code: RECONCILIATION_FINDING_CODES.POSITION_RESERVED_QUANTITY_INVALID,
+          severity: "error",
+          category: "reservation",
+          entityType: "position",
+          entityIds: [positionId],
+          ownerId: position.userId,
+          description: "Position reserved quantity is missing, invalid, or exceeds its whole-share quantity.",
+          evidence: {
+            quantityValid: isPositiveSafeInteger(position.quantity),
+            reservedQuantityValid: isNonNegativeSafeInteger(position.reservedQuantity) &&
+              (!isPositiveSafeInteger(position.quantity) || (position.reservedQuantity as number) <= position.quantity),
+          },
+          assessment: "inconclusive",
         });
       }
     }
@@ -885,6 +1336,101 @@ export function createTradingReconciliationService(dependencies: ReconciliationD
           },
         });
       }
+    }
+
+    const comparedReservationIdentities = new Set<string>();
+    for (const [identity, identityPositions] of positionsByIdentity) {
+      comparedReservationIdentities.add(identity);
+      if (identityPositions.length !== 1) continue;
+      const position = identityPositions[0]!;
+      const positionId = idString(position._id);
+      if (!isNonNegativeSafeInteger(position.reservedQuantity) ||
+        (isPositiveSafeInteger(position.quantity) && position.reservedQuantity > position.quantity)) {
+        addFinding({
+          code: RECONCILIATION_FINDING_CODES.POSITION_RESERVED_SHARES_UNRECONCILABLE,
+          category: "reservation",
+          entityType: "position",
+          entityIds: [positionId],
+          ownerId: position.userId,
+          description: "Reserved shares cannot be compared because the persisted Position reservation is invalid.",
+          evidence: { reservedQuantityValid: false },
+          assessment: "unreconcilable",
+        });
+        continue;
+      }
+      if (reservationOwnersIncomplete.has(String(position.userId)) ||
+        reservationIdentitiesIncomplete.has(identity)) {
+        addFinding({
+          code: RECONCILIATION_FINDING_CODES.POSITION_RESERVED_SHARES_UNRECONCILABLE,
+          category: "reservation",
+          entityType: "position",
+          entityIds: [positionId, ...(reservedShareOrderIdsByIdentity.get(identity) ?? [])],
+          ownerId: position.userId,
+          description: "Reserved shares cannot be compared because an active order reservation is invalid or incomplete.",
+          evidence: { activeOrderReservationsComplete: false },
+          assessment: "inconclusive",
+        });
+        continue;
+      }
+      const expected = expectedReservedSharesByIdentity.get(identity) ?? 0n;
+      if (expected !== BigInt(position.reservedQuantity)) {
+        addFinding({
+          code: RECONCILIATION_FINDING_CODES.POSITION_RESERVED_SHARES_MISMATCH,
+          severity: "error",
+          category: "reservation",
+          entityType: "multiple",
+          entityIds: [positionId, ...(reservedShareOrderIdsByIdentity.get(identity) ?? [])],
+          ownerId: position.userId,
+          description: "Persisted reserved shares differ from active conditional SELL-order reservations.",
+          evidence: {
+            expectedReservedQuantity: Number(expected),
+            actualReservedQuantity: position.reservedQuantity,
+          },
+          lifecycleState: lifecycleForOrders(reservedShareOrderIdsByIdentity.get(identity) ?? []),
+          relatedJobIds: relatedJobsForOrders(reservedShareOrderIdsByIdentity.get(identity) ?? []),
+          reservation: {
+            kind: "shares",
+            amountPaise: null,
+            quantity: position.reservedQuantity,
+            state: "retained",
+          },
+          recoveryEvidenceNeeded: RECOVERY_EVIDENCE_NEEDED,
+        });
+      }
+    }
+    for (const [identity, expected] of expectedReservedSharesByIdentity) {
+      if (comparedReservationIdentities.has(identity)) continue;
+      const [ownerId, exchange, symbol] = identity.split("\u0000");
+      const orderIds = reservedShareOrderIdsByIdentity.get(identity) ?? [];
+      addFinding({
+        code: RECONCILIATION_FINDING_CODES.POSITION_RESERVED_SHARES_MISMATCH,
+        severity: "error",
+        category: "reservation",
+        entityType: "multiple",
+        entityIds: orderIds,
+        ownerId,
+        description: "Active conditional SELL orders reserve shares for an instrument with no persisted Position.",
+        evidence: {
+          exchange: exchange ?? null,
+          symbol: symbol ?? null,
+          expectedReservedQuantity: expected <= MAX_SAFE_INTEGER_BIGINT ? Number(expected) : null,
+          actualReservedQuantity: 0,
+        },
+        assessment: expected > MAX_SAFE_INTEGER_BIGINT || reservationOwnersIncomplete.has(ownerId ?? "")
+          ? "inconclusive"
+          : "detected",
+        comparisonConclusive:
+          expected <= MAX_SAFE_INTEGER_BIGINT && !reservationOwnersIncomplete.has(ownerId ?? ""),
+        lifecycleState: lifecycleForOrders(orderIds),
+        relatedJobIds: relatedJobsForOrders(orderIds),
+        reservation: {
+          kind: "shares",
+          amountPaise: null,
+          quantity: null,
+          state: "retained",
+        },
+        recoveryEvidenceNeeded: RECOVERY_EVIDENCE_NEEDED,
+      });
     }
 
     for (const [key, identityTrades] of tradesByIdentity) {
@@ -978,7 +1524,11 @@ export function createTradingReconciliationService(dependencies: ReconciliationD
       if (!validDate(baseline)) historyReason = "opening_timestamp_unavailable";
       else if (portfolio.lastResetAt !== null) historyReason = "cash_reset_history_unavailable";
       else if (portfolio.currency !== "INR") historyReason = "unsupported_currency";
-      else if (!isNonNegativeSafeInteger(portfolio.availableCashPaise)) historyReason = "invalid_available_cash";
+      else if (
+        !isNonNegativeSafeInteger(portfolio.availableCashPaise) ||
+        !isNonNegativeSafeInteger(portfolio.reservedCashPaise) ||
+        !Number.isSafeInteger((portfolio.availableCashPaise as number) + (portfolio.reservedCashPaise as number))
+      ) historyReason = "invalid_portfolio_cash";
 
       const ownerOrders = orders.filter((order) => order.userId === ownerId);
       const ownerTrades = trades.filter((trade) => trade.userId === ownerId);
@@ -1021,7 +1571,7 @@ export function createTradingReconciliationService(dependencies: ReconciliationD
           expectedCash += cashDelta;
         }
       }
-      if (!historyReason && (expectedCash < 0n || expectedCash > BigInt(Number.MAX_SAFE_INTEGER))) {
+      if (!historyReason && (expectedCash < 0n || expectedCash > MAX_SAFE_INTEGER_BIGINT)) {
         historyReason = "derived_cash_outside_safe_range";
       }
 
@@ -1036,7 +1586,10 @@ export function createTradingReconciliationService(dependencies: ReconciliationD
           evidence: { reason: historyReason },
           assessment: "unreconcilable",
         });
-      } else if (expectedCash !== BigInt(portfolio.availableCashPaise as number)) {
+      } else if (
+        expectedCash !==
+        BigInt(portfolio.availableCashPaise as number) + BigInt(portfolio.reservedCashPaise as number)
+      ) {
         addFinding({
           code: RECONCILIATION_FINDING_CODES.PORTFOLIO_CASH_MISMATCH,
           severity: "error",
@@ -1044,15 +1597,105 @@ export function createTradingReconciliationService(dependencies: ReconciliationD
           entityType: "portfolio",
           entityIds: [portfolioId],
           ownerId,
-          description: "Available portfolio cash differs from the initialized balance adjusted by recorded BUY/SELL Trade values.",
+          description: "Available and reserved portfolio cash combined differs from the initialized balance adjusted by recorded BUY/SELL Trade values.",
           evidence: {
-            expectedAvailableCashPaise: Number(expectedCash),
+            expectedTotalCashPaise: Number(expectedCash),
             actualAvailableCashPaise: portfolio.availableCashPaise as number,
+            actualReservedCashPaise: portfolio.reservedCashPaise as number,
+            actualTotalCashPaise:
+              (portfolio.availableCashPaise as number) + (portfolio.reservedCashPaise as number),
             openingCashPaise: STARTING_CASH_PAISE,
             tradeCount: ownerTrades.length,
           },
         });
       }
+
+      if (
+        !isNonNegativeSafeInteger(portfolio.reservedCashPaise) ||
+        !Number.isSafeInteger((portfolio.availableCashPaise as number) + (portfolio.reservedCashPaise as number))
+      ) {
+        addFinding({
+          code: RECONCILIATION_FINDING_CODES.PORTFOLIO_RESERVED_CASH_UNRECONCILABLE,
+          severity: "error",
+          category: "reservation",
+          entityType: "portfolio",
+          entityIds: [portfolioId],
+          ownerId,
+          description: "Reserved cash cannot be compared because the persisted portfolio cash state is invalid.",
+          evidence: { reservedCashValid: isNonNegativeSafeInteger(portfolio.reservedCashPaise) },
+          assessment: "unreconcilable",
+        });
+      } else if (reservationOwnersIncomplete.has(ownerId)) {
+        addFinding({
+          code: RECONCILIATION_FINDING_CODES.PORTFOLIO_RESERVED_CASH_UNRECONCILABLE,
+          category: "reservation",
+          entityType: "portfolio",
+          entityIds: [
+            portfolioId,
+            ...orders.filter((order) => order.userId === ownerId && orderHasReservation(order))
+              .map((order) => idString(order._id)),
+          ],
+          ownerId,
+          description: "Reserved cash cannot be compared because an active order reservation is invalid or incomplete.",
+          evidence: { activeOrderReservationsComplete: false },
+          assessment: "inconclusive",
+        });
+      } else {
+        const expectedReservedCash = expectedReservedCashByOwner.get(ownerId) ?? 0n;
+        if (expectedReservedCash !== BigInt(portfolio.reservedCashPaise)) {
+          addFinding({
+            code: RECONCILIATION_FINDING_CODES.PORTFOLIO_RESERVED_CASH_MISMATCH,
+            severity: "error",
+            category: "reservation",
+            entityType: "portfolio",
+            entityIds: [
+              portfolioId,
+              ...orders.filter((order) => order.userId === ownerId && orderHasReservation(order))
+                .map((order) => idString(order._id)),
+            ],
+            ownerId,
+            description: "Persisted reserved cash differs from active conditional BUY-order reservations.",
+            evidence: {
+              expectedReservedCashPaise:
+                expectedReservedCash <= MAX_SAFE_INTEGER_BIGINT ? Number(expectedReservedCash) : null,
+              actualReservedCashPaise: portfolio.reservedCashPaise,
+            },
+            lifecycleState: lifecycleForOrders(orders
+              .filter((order) => order.userId === ownerId && orderHasReservation(order))
+              .map((order) => idString(order._id))
+              .filter((value): value is string => value !== null)),
+            relatedJobIds: relatedJobsForOrders(orders
+              .filter((order) => order.userId === ownerId && orderHasReservation(order))
+              .map((order) => idString(order._id))
+              .filter((value): value is string => value !== null)),
+            reservation: {
+              kind: "cash",
+              amountPaise: isNonNegativeSafeInteger(portfolio.reservedCashPaise)
+                ? portfolio.reservedCashPaise
+                : null,
+              quantity: null,
+              state: "retained",
+            },
+            recoveryEvidenceNeeded: RECOVERY_EVIDENCE_NEEDED,
+          });
+        }
+      }
+    }
+
+    for (const [ownerId, expectedReservedCash] of expectedReservedCashByOwner) {
+      if (portfoliosByOwner.has(ownerId)) continue;
+      addFinding({
+        code: RECONCILIATION_FINDING_CODES.PORTFOLIO_RESERVED_CASH_UNRECONCILABLE,
+        severity: "error",
+        category: "reservation",
+        entityType: "order",
+        entityIds: orders.filter((order) => order.userId === ownerId && orderHasReservation(order))
+          .map((order) => idString(order._id)),
+        ownerId,
+        description: "Active conditional BUY orders reserve cash for an owner with no persisted portfolio.",
+        evidence: { expectedReservedCashPaise: Number(expectedReservedCash), portfolioPresent: false },
+        assessment: "inconclusive",
+      });
     }
 
     const completedAt = dependencies.now();
@@ -1077,6 +1720,11 @@ const defaultDependencies: ReconciliationDependencies = {
   findTrades: () => Trade.find({}).lean().exec(),
   findPositions: () => Position.find({}).lean().exec(),
   findIdempotencyRecords: () => OrderIdempotencyRecordModel.find({}).lean().exec(),
+  findBackgroundJobs: () => BackgroundJob.find({
+    jobType: { $in: ["ORDER_EVALUATION", "ORDER_EXPIRY", "PRICE_ALERT_EVALUATION", "MARKET_DATA_EVENT"] },
+    status: { $in: ["PENDING", "PROCESSING", "RETRY_SCHEDULED", "DEAD_LETTERED"] },
+  }).lean().exec(),
+  findPriceAlerts: () => PriceAlert.find({}).lean().exec(),
   now: () => new Date(),
 };
 

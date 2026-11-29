@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import test from "node:test";
+import { AuthProvider } from "../client/src/auth/session-context.tsx";
 import { LimitOrderRows, LimitOrdersPage, orderActionLabel } from "../client/src/orders/limit-orders-page.tsx";
 import {
   cancelOrder,
@@ -34,9 +35,11 @@ const PUBLIC_ORDER = {
   bracketOcoPeerOrderId: null,
   bracketActive: null,
   status: "PENDING",
+  conditionalMonitoringStatus: "not_currently_subscribed",
   expiresAt: null,
   cancelledAt: null,
   expiredAt: null,
+  reconciliationRequiredAt: null,
   createdAt: "2026-11-27T12:00:00.000Z",
   updatedAt: "2026-11-27T12:00:00.000Z",
 };
@@ -97,9 +100,27 @@ test("client validates manual NSE/BSE identities and converts INR decimals exact
 
 test("client order parser rejects malformed, unsafe, or non-LIMIT price state", () => {
   assert.equal(parseLimitOrder(PUBLIC_ORDER)?.limitPricePaise, 25_050);
+  assert.equal(parseLimitOrder({
+    ...PUBLIC_ORDER,
+    conditionalMonitoringStatus: undefined,
+  })?.conditionalMonitoringStatus, "status_unavailable");
   assert.equal(parseLimitOrder({ ...PUBLIC_ORDER, quantity: 1.5 }), null);
   assert.equal(parseLimitOrder({ ...PUBLIC_ORDER, limitPricePaise: Number.MAX_SAFE_INTEGER + 1 }), null);
   assert.equal(parseLimitOrder({ ...PUBLIC_ORDER, orderType: "MARKET", limitPricePaise: 100 }), null);
+  const reconciliationOrder = parseLimitOrder({
+    ...PUBLIC_ORDER,
+    status: "RECONCILIATION_REQUIRED",
+    reconciliationRequiredAt: "2026-11-28T10:00:00.000Z",
+  });
+  assert.equal(reconciliationOrder?.status, "RECONCILIATION_REQUIRED");
+  assert.equal(reconciliationOrder?.reconciliationRequiredAt, "2026-11-28T10:00:00.000Z");
+  assert.equal(parseLimitOrder({ ...PUBLIC_ORDER, status: "RECONCILIATION_REQUIRED" }), null);
+  assert.equal(parseLimitOrder({
+    ...PUBLIC_ORDER,
+    status: "RECONCILIATION_REQUIRED",
+    reconciliationRequiredAt: "2026-11-28T10:00:00.000Z",
+    filledQuantity: 1,
+  }), null);
 });
 
 test("client validates bracket relationships and marks linked exit children inactive", async () => {
@@ -152,13 +173,14 @@ test("orders page renders stop-loss thresholds and allows pending stop-loss canc
 
   assert.ok(stopLossRow);
   assert.match(stopLossRow, /₹245\.00/);
+  assert.match(stopLossRow, /Not currently subscribed; not being evaluated automatically/);
   assert.match(stopLossRow, />Cancel<\/button>/);
   assert.equal(orderActionLabel({ ...orders[2]!, status: "CANCELLED" }), "—");
   assert.match(markup, /<button[^>]*>Cancel<\/button>/);
 });
 
 test("orders page offers stop-loss creation and clearly marks trigger execution as inactive", () => {
-  const markup = renderToStaticMarkup(createElement(LimitOrdersPage));
+  const markup = renderToStaticMarkup(createElement(AuthProvider, null, createElement(LimitOrdersPage)));
   assert.match(markup, /Stop-loss order/);
   assert.match(markup, /Stop price/);
   assert.match(markup, /Expiry/);
@@ -166,7 +188,7 @@ test("orders page offers stop-loss creation and clearly marks trigger execution 
 });
 
 test("orders page offers bracket entry configuration and explains inactive children and OCO limits", () => {
-  const markup = renderToStaticMarkup(createElement(LimitOrdersPage));
+  const markup = renderToStaticMarkup(createElement(AuthProvider, null, createElement(LimitOrdersPage)));
   assert.match(markup, /Bracket order/);
   assert.match(markup, /Order type/);
   assert.doesNotMatch(markup, /Create bracket/);

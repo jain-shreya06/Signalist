@@ -64,6 +64,16 @@ button:focus-visible, input:focus-visible, a:focus-visible { outline: 2px solid 
 .portfolio-message { margin: 20px 0 0; color: #a9bbc0; font-size: 14px; }
 .portfolio-error { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-top: 18px; padding: 15px; border: 1px solid #624746; border-radius: 11px; background: rgb(96 49 46 / 16%); }
 .portfolio-error p { margin: 0; color: #ffc0ba; font-size: 13px; line-height: 1.5; }
+.portfolio-holdings { margin-top: 24px; padding-top: 22px; border-top: 1px solid #203640; }
+.portfolio-holdings .portfolio-heading { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 12px; }
+.portfolio-holdings h3 { margin: 0; color: #f3f8fa; font-size: 20px; letter-spacing: -.03em; }
+.portfolio-holdings .portfolio-heading > p { max-width: 380px; margin: 0; color: #93a8b0; font-size: 11px; line-height: 1.5; }
+.portfolio-holdings-scroll { max-width: 100%; margin-top: 16px; overflow: auto; border: 1px solid #203640; border-radius: 10px; }
+.portfolio-holdings-table { width: 100%; border-collapse: collapse; white-space: nowrap; font-size: 11px; }
+.portfolio-holdings-table th, .portfolio-holdings-table td { padding: 11px 12px; border-bottom: 1px solid #203640; color: #cbd9dc; text-align: right; font-variant-numeric: tabular-nums; }
+.portfolio-holdings-table thead th { background: #10232d; color: #93a8b0; font-size: 10px; letter-spacing: .04em; text-transform: uppercase; }
+.portfolio-holdings-table tbody th { color: #e5f1f1; font-weight: 600; text-align: left; }
+.portfolio-holdings-table tr:last-child th, .portfolio-holdings-table tr:last-child td { border-bottom: 0; }
 .market-data-panel { width: min(100%, 1040px); margin: 22px auto 0; padding: clamp(22px, 4vw, 32px); border: 1px solid #233b45; border-radius: 18px; background: rgb(11 25 34 / 94%); }
 .market-data-heading, .market-data-section-heading, .market-data-quote-heading, .market-data-history-summary { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px; }
 .market-data-heading h2, .market-data-section-heading h3, .market-data-quote h3, .market-data-history h3 { margin: 0; color: #f3f8fa; font-size: clamp(21px, 4vw, 27px); letter-spacing: -.035em; }
@@ -142,6 +152,7 @@ button:focus-visible, input:focus-visible, a:focus-visible { outline: 2px solid 
 .watchlists-heading { margin-bottom: 22px; }
 .watchlists-heading h1 { margin: 0; color: #f3f8fa; font-size: clamp(30px, 6vw, 42px); letter-spacing: -.04em; }
 .watchlists-heading > p { max-width: 360px; margin: 0; color: #93a8b0; font-size: 13px; line-height: 1.6; }
+.watchlist-realtime-status { display: grid; max-width: 360px; gap: 5px; margin: 0; color: #9fb3b9; font-size: 12px; text-align: right; }
 .watchlists-layout { display: grid; grid-template-columns: minmax(240px, 320px) minmax(0, 1fr); align-items: start; gap: 18px; }
 .watchlists-sidebar, .watchlist-detail-panel { min-width: 0; padding: clamp(18px, 3vw, 28px); border: 1px solid #233b45; border-radius: 17px; background: rgb(11 25 34 / 94%); }
 .watchlists-sidebar-heading h2, .watchlist-detail-heading h2 { margin: 0; color: #f3f8fa; font-size: 21px; letter-spacing: -.03em; }
@@ -179,6 +190,12 @@ button:focus-visible, input:focus-visible, a:focus-visible { outline: 2px solid 
 .watchlist-instrument-identity strong { overflow-wrap: anywhere; color: #e5f1f1; font-size: 15px; letter-spacing: .02em; }
 .watchlist-instrument-actions { flex-wrap: wrap; }
 .watchlist-remove-button { min-height: 31px; padding: 0 9px; border: 1px solid #624746; border-radius: 7px; background: transparent; color: #ffc0ba; cursor: pointer; font-size: 11px; }
+.watchlist-quote { display: grid; min-width: min(100%, 220px); flex: 1; gap: 3px; color: #91a6ad; font-size: 11px; }
+.watchlist-quote-price { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; }
+.watchlist-quote-price strong { color: #e5f1f1; font-size: 16px; }
+.watchlist-quote-state { padding: 3px 7px; border: 1px solid #286650; border-radius: 999px; color: #80e1bf; font-size: 10px; font-weight: 700; }
+.watchlist-quote-stale { border-color: #806841; color: #f0c983; }
+.watchlist-quote-unavailable { color: #c1a982; line-height: 1.5; }
 .watchlist-disclaimer { margin: 22px 0 0; padding-top: 15px; border-top: 1px solid #203640; color: #8299a2; font-size: 11px; line-height: 1.6; }
 .watchlists-message { margin: 0 0 15px; padding: 12px 14px; border: 1px solid #624746; border-radius: 10px; font-size: 13px; line-height: 1.5; }
 .watchlists-error { background: rgb(96 49 46 / 16%); color: #ffc0ba; }
@@ -195,6 +212,23 @@ button:focus-visible, input:focus-visible, a:focus-visible { outline: 2px solid 
 .limit-orders-heading h1 { margin: 0; color: #f3f8fa; font-size: clamp(30px, 6vw, 42px); letter-spacing: -.04em; }
 .limit-orders-heading > p { max-width: 390px; margin: 0; color: #93a8b0; font-size: 13px; line-height: 1.6; }
 .limit-order-form-panel, .limit-order-list-panel { margin-top: 18px; padding: clamp(18px, 3vw, 28px); border: 1px solid #233b45; border-radius: 17px; background: rgb(11 25 34 / 94%); }
+.market-order-panel { margin-top: 18px; padding: clamp(18px, 3vw, 28px); border: 1px solid #286650; border-radius: 17px; background: linear-gradient(135deg, rgb(38 101 80 / 12%), rgb(11 25 34 / 94%) 58%); }
+.market-order-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px; }
+.market-order-heading h2 { margin: 0; color: #f3f8fa; font-size: 21px; letter-spacing: -.03em; }
+.market-order-heading > p { max-width: 430px; margin: 0; color: #93a8b0; font-size: 12px; line-height: 1.6; }
+.market-order-form, .market-order-submit-form { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: end; gap: 12px; margin-top: 18px; }
+.market-order-field { display: grid; min-width: 0; gap: 7px; }
+.market-order-field label { color: #c7d6d9; font-size: 12px; font-weight: 650; }
+.market-order-field input, .market-order-field select { width: 100%; min-width: 0; min-height: 43px; padding: 0 12px; border: 1px solid #2a414b; border-radius: 9px; background: #091820; color: #edf4f8; }
+.market-order-quote { margin-top: 15px; padding: 14px; border: 1px solid #203640; border-radius: 10px; background: #091820; color: #cbd9dc; font-size: 12px; line-height: 1.55; }
+.market-order-quote strong { color: #e5f1f1; }
+.market-order-quote p { margin: 5px 0 0; }
+.market-order-submit-form { grid-template-columns: minmax(150px, .7fr) minmax(180px, 1fr) minmax(240px, 1.5fr) auto; }
+.market-order-balance { display: grid; gap: 5px; color: #a9bbc0; font-size: 12px; line-height: 1.5; }
+.market-order-message { margin: 14px 0 0; padding: 12px 14px; border: 1px solid #624746; border-radius: 10px; font-size: 12px; line-height: 1.55; }
+.market-order-error { background: rgb(96 49 46 / 16%); color: #ffc0ba; }
+.market-order-success { border-color: #286650; background: rgb(38 101 80 / 14%); color: #80e1bf; }
+.market-order-disclaimer { margin: 15px 0 0; color: #8299a2; font-size: 11px; line-height: 1.6; }
 .limit-order-form-panel h2, .limit-order-list-heading h2 { margin: 0; color: #f3f8fa; font-size: 21px; letter-spacing: -.03em; }
 .limit-order-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-top: 18px; }
 .limit-order-field { display: grid; min-width: 0; gap: 7px; }
@@ -215,8 +249,10 @@ button:focus-visible, input:focus-visible, a:focus-visible { outline: 2px solid 
 .limit-order-status { display: inline-flex; padding: 4px 8px; border: 1px solid #806841; border-radius: 999px; color: #f0c983; font-size: 10px; font-weight: 700; }
 .limit-order-status-cancelled, .limit-order-status-expired { border-color: #46525a; color: #c5d0d3; }
 .limit-order-status-filled { border-color: #286650; color: #80e1bf; }
+.limit-order-reconciliation-note { display: block; max-width: 220px; margin-top: 5px; color: #ffaaa4; font-size: 10px; line-height: 1.4; white-space: normal; }
 .limit-order-cancel { padding: 6px 9px; border: 1px solid #624746; border-radius: 7px; background: transparent; color: #ffc0ba; cursor: pointer; font-size: 11px; }
 .limit-order-cancel:disabled { cursor: wait; opacity: .6; }
+@media (max-width: 760px) { .market-order-form, .market-order-submit-form { grid-template-columns: 1fr; } .market-order-submit-form > .button { width: 100%; } .market-order-heading { align-items: flex-start; } }
 @media (max-width: 640px) { .limit-order-form { grid-template-columns: 1fr; } .limit-order-form > .button { width: 100%; } .limit-orders-heading { align-items: flex-start; } }
 
 .history-page { width: min(100%, 1320px); margin: clamp(36px, 7vh, 68px) auto 0; }
@@ -247,6 +283,7 @@ button:focus-visible, input:focus-visible, a:focus-visible { outline: 2px solid 
 .history-side-buy, .history-status-filled { border-color: #286650; color: #80e1bf; }
 .history-side-sell { border-color: #806841; color: #f0c983; }
 .history-status-pending, .history-status-partially_filled { border-color: #806841; color: #f0c983; }
+.history-status-reconciliation_required { border-color: #a64d4d; color: #ffaaaa; }
 .history-pagination { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 14px; margin-top: 17px; color: #9aadb5; font-size: 12px; }
 @media (max-width: 760px) { .history-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 480px) { .history-filters { grid-template-columns: 1fr; } .history-filters > .button { width: 100%; } }

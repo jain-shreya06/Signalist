@@ -8,6 +8,7 @@ import {
   type MarketDataStreamingProvider,
 } from "../server/src/services/market-data-streaming.service.ts";
 import { InMemoryQuoteCache } from "../server/src/services/market-data-quote-cache.ts";
+import { DEFAULT_QUOTE_CACHE_TTL_MS, DEFAULT_QUOTE_MAX_STALENESS_MS } from "../server/src/services/market-data.service.ts";
 
 const now = new Date("2026-11-28T10:00:00.000Z");
 const instrument: InstrumentIdentity = { exchange: "NSE", symbol: "RELIANCE" };
@@ -83,6 +84,55 @@ test("validated stream event updates the shared cache before normalized publicat
   assert.equal(service.getStatus().state, "connected");
 });
 
+test("provider subscriptions remain active until every backend and socket consumer releases them", async () => {
+  const provider = new MockProvider();
+  const service = createMarketDataStreamingService(
+    provider,
+    new InMemoryQuoteCache(),
+    new InMemoryMarketDataEventPublisher(),
+    { clock: () => now },
+  );
+  await service.start();
+
+  assert.equal(await service.retainConsumer(instrument, "background-order-queue"), true);
+  assert.equal(await service.subscribe(instrument), true);
+  assert.equal(provider.subscribed.length, 1);
+  assert.equal(await service.unsubscribe(instrument), true);
+  assert.equal(provider.unsubscribed.length, 0);
+
+  assert.equal(await service.releaseConsumer(instrument, "background-order-queue"), true);
+  assert.equal(provider.unsubscribed.length, 1);
+  await service.close();
+});
+
+test("cached price snapshots preserve source and receipt times and distinguish fresh, stale, and expired data", async () => {
+  const provider = new MockProvider();
+  const cache = new InMemoryQuoteCache();
+  const sourceAt = new Date(now.getTime() - 1_000);
+  let currentTime = new Date(now);
+  const service = createMarketDataStreamingService(
+    provider,
+    cache,
+    new InMemoryMarketDataEventPublisher(),
+    { clock: () => new Date(currentTime) },
+  );
+  await service.start();
+  await service.subscribe(instrument);
+  await provider.emit(event({ providerAt: sourceAt, receivedAt: now }));
+
+  const fresh = await service.getCachedPriceSnapshot(instrument);
+  assert.equal(fresh?.freshness, "fresh");
+  assert.equal(fresh?.event.providerAt.toISOString(), sourceAt.toISOString());
+  assert.equal(fresh?.event.receivedAt.toISOString(), now.toISOString());
+  assert.equal(fresh?.freshUntil.toISOString(), new Date(sourceAt.getTime() + DEFAULT_QUOTE_CACHE_TTL_MS).toISOString());
+
+  currentTime = new Date(sourceAt.getTime() + DEFAULT_QUOTE_CACHE_TTL_MS + 1);
+  assert.equal((await service.getCachedPriceSnapshot(instrument))?.freshness, "stale");
+
+  currentTime = new Date(sourceAt.getTime() + DEFAULT_QUOTE_MAX_STALENESS_MS + 1);
+  assert.equal(await service.getCachedPriceSnapshot(instrument), undefined);
+});
+
 test("invalid, stale, future, duplicate, and out-of-order events never overwrite or republish", async () => {
   const provider = new MockProvider();
   const cache = new InMemoryQuoteCache();
@@ -129,6 +179,54 @@ test("concurrent duplicate events are serialized and published once", async () =
   const duplicate = event();
   await Promise.all([provider.emit(duplicate), provider.emit(duplicate)]);
   assert.equal(published, 1);
+});
+
+test("durable event persistence completes before cache update and publication", async () => {
+  const provider = new MockProvider();
+  const cache = new InMemoryQuoteCache();
+  const publisher = new InMemoryMarketDataEventPublisher();
+  const persisted: MarketDataPriceEvent[] = [];
+  let published = false;
+  publisher.subscribe(() => {
+    published = true;
+    assert.ok(cache.getPriceEvent("mock-stream", instrument, now, 300_000));
+  });
+  const service = createMarketDataStreamingService(provider, cache, publisher, {
+    clock: () => now,
+    persistEvent: async (value, scheduledAt) => {
+      assert.equal(cache.getPriceEvent("mock-stream", instrument, now, 300_000), undefined);
+      assert.equal(scheduledAt.getTime(), value.receivedAt.getTime());
+      persisted.push(value);
+    },
+  });
+  await service.start();
+  await service.subscribe(instrument);
+
+  const result = await provider.emit(event());
+
+  assert.equal(result?.accepted, true);
+  assert.equal(persisted.length, 1);
+  assert.equal(published, true);
+});
+
+test("durable event persistence failures prevent cache updates and publication", async () => {
+  const provider = new MockProvider();
+  const cache = new InMemoryQuoteCache();
+  const publisher = new InMemoryMarketDataEventPublisher();
+  let published = false;
+  publisher.subscribe(() => { published = true; });
+  const service = createMarketDataStreamingService(provider, cache, publisher, {
+    clock: () => now,
+    persistEvent: async () => { throw new Error("persistence unavailable"); },
+  });
+  await service.start();
+  await service.subscribe(instrument);
+
+  const result = await provider.emit(event());
+
+  assert.deepEqual(result, { accepted: false, reason: "event_persistence_failed" });
+  assert.equal(cache.getPriceEvent("mock-stream", instrument, now, 300_000), undefined);
+  assert.equal(published, false);
 });
 
 test("cache errors do not crash ingestion and normalized events are still published after the cache attempt", async () => {

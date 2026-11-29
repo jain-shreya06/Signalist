@@ -215,6 +215,16 @@ export class MarketOrderEligibilityService {
     }
   }
 
+  async evaluateExchangeSession(
+    exchange: unknown,
+    instant: Date,
+  ): Promise<SessionEligibilityDecision> {
+    if ((exchange !== "NSE" && exchange !== "BSE") || !isValidTimestamp(instant)) {
+      return { eligible: false, reason: "session_unknown" };
+    }
+    return this.resolveEligibleSession(exchange, instant);
+  }
+
   async evaluate(requestValue: ValidatedMarketOrderRequest): Promise<MarketOrderEligibilityResult> {
     const validatedRequest = validateMarketOrderRequest(requestValue);
     if (!validatedRequest.success) return rejection("invalid_order_request");

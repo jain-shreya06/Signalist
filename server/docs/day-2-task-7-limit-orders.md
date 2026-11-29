@@ -2,7 +2,7 @@
 
 ## Scope and semantics
 
-Signalist persists authenticated paper BUY and SELL limit orders for NSE/BSE equities. A BUY limit price is the maximum acceptable purchase price; a SELL limit price is the minimum acceptable sale price. Reaching the limit price does **not** guarantee a fill. Task 7 does not evaluate market events, create fills/trades, or connect to a broker; automatic trigger evaluation remains deferred to Task 10.
+Signalist persists authenticated paper BUY and SELL limit orders for NSE/BSE equities. A BUY limit price is the maximum acceptable purchase price; a SELL limit price is the minimum acceptable sale price. Reaching the limit price does **not** guarantee a fill. The original Task 7 path did not evaluate events; Task 10 now has conditional background evaluation for standalone orders when durable events, verified quote evidence, an eligible exchange session, transactions, and the worker are all available. Those prerequisites are not currently established operationally.
 
 The order continues to use the existing `orders` collection and per-user portfolio. There is no `portfolioId` in the current Day 1 model because the portfolio is uniquely owned by `userId`. No separate ledger or fee model is added.
 
@@ -45,7 +45,9 @@ Create JSON uses `exchange`, `symbol`, `side`, `orderType: "LIMIT"`, `quantity`,
 
 ## Expiry and limitations
 
-Expiry is represented on the order and handled transactionally when an expired order is listed or retrieved, when cancellation is requested, before limit-order cash/share reservation checks, and before market BUY/SELL available-cash or available-share checks. The financial checks expire due orders for the authenticated user inside their existing transaction before reading availability. A conditional `PENDING`-to-`EXPIRED` transition and reservation release occur in that same transaction, so a terminal order cannot release its reservation again. No background expiry worker exists in Task 7; an untouched expired order may retain its reservation until one of these operations processes it. Task 10 background processing is not introduced here.
+Expiry is represented on the order and handled transactionally when an expired order is listed or retrieved, when cancellation is requested, before limit-order cash/share reservation checks, and before market BUY/SELL available-cash or available-share checks. An expiry job is also persisted and recovered by the Task 10 worker when enabled. Both paths use conditional state transitions and authoritative reservation services; repeated expiry cannot release a reservation twice. If a conditional job exhausts its processing attempts, the pending order is held as `RECONCILIATION_REQUIRED`, retains its reservation, and is reported for server-side review rather than silently left executable.
+
+The client also includes a separate market-order form. See Task 10 documentation for worker status and conditional execution limitations; a UI quote is not execution approval.
 
 Reservation arithmetic and ownership behavior are unit-tested with in-memory dependencies. A real MongoDB transaction/replica-set integration was not run; this feature must fail closed if transactions are unavailable. The frontend is covered through its parsing/API contract tests; no browser automation environment is configured. No claim of production readiness is made.
 

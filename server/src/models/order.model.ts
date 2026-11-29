@@ -33,14 +33,17 @@ function hasConsistentLifecycleMetadata(order: OrderDocument, status: string): b
   if (
     (status !== "CANCELLED" && order.cancelledAt !== undefined) ||
     (status !== "EXPIRED" && order.expiredAt !== undefined) ||
+    (status !== "RECONCILIATION_REQUIRED" && order.reconciliationRequiredAt !== undefined) ||
     (order.cancelledAt !== undefined && !isValidDate(order.cancelledAt)) ||
     (order.expiredAt !== undefined && !isValidDate(order.expiredAt)) ||
+    (order.reconciliationRequiredAt !== undefined && !isValidDate(order.reconciliationRequiredAt)) ||
     (status === "CANCELLED" && order.expiredAt !== undefined) ||
-    (status === "EXPIRED" && order.cancelledAt !== undefined)
+    (status === "EXPIRED" && order.cancelledAt !== undefined) ||
+    (status === "RECONCILIATION_REQUIRED" &&
+      (order.cancelledAt !== undefined || order.expiredAt !== undefined || order.reconciliationRequiredAt === undefined))
   ) return false;
 
   if (status === "FILLED") {
-    if (order.orderType === "STOP_LOSS") return false;
     const execution = order.execution;
     return (
       execution !== undefined &&
@@ -279,6 +282,7 @@ export const OrderSchema = new Schema<OrderDocument>(
     },
     cancelledAt: { type: Date },
     expiredAt: { type: Date },
+    reconciliationRequiredAt: { type: Date },
   },
   {
     collection: "orders",
@@ -302,6 +306,14 @@ OrderSchema.index(
 OrderSchema.index(
   { userId: 1, status: 1, expiresAt: 1 },
   { name: "idx_orders_user_status_expiresAt" },
+);
+OrderSchema.index(
+  { status: 1, expiresAt: 1, _id: 1 },
+  { name: "idx_orders_status_expiresAt_id" },
+);
+OrderSchema.index(
+  { status: 1, bracketRole: 1, exchange: 1, symbol: 1, orderType: 1 },
+  { name: "idx_orders_conditional_instrument_status" },
 );
 OrderSchema.index(
   { idempotencyRecordId: 1 },

@@ -9,6 +9,7 @@ import type {
   InstrumentIdentity,
   MarketDataExchange,
   MarketDataPriceEvent,
+  ProviderCapabilityDescriptor,
   ProviderInstrumentMapping,
 } from "../../domain/market-data/market-data.types.js";
 import type {
@@ -207,6 +208,7 @@ export function createNativeFinnhubWebSocketFactory(): FinnhubWebSocketFactory |
 
 export class FinnhubWebSocketAdapter implements MarketDataStreamingProvider {
   readonly providerId = FINNHUB_PROVIDER_ID;
+  readonly capabilities: ProviderCapabilityDescriptor;
   private readonly mappingsByInstrument = new Map<string, ProviderInstrumentMapping>();
   private readonly mappingsByProviderSymbol = new Map<string, ProviderInstrumentMapping>();
   private readonly clock: () => Date;
@@ -268,19 +270,56 @@ export class FinnhubWebSocketAdapter implements MarketDataStreamingProvider {
       }
     }
 
-    if (this.disabledReason !== undefined) return;
-    if (!configuration.enabled) this.disabledReason = "disabled";
-    else if (!configuration.token?.trim()) this.disabledReason = "missing_token";
-    else if (this.mappingsByInstrument.size === 0 || this.entitlementByExchange.size === 0) {
-      this.disabledReason = "provider_coverage_unverified";
-    } else if (this.mappingsByInstrument.size > this.maxSubscriptions) {
-      this.disabledReason = "invalid_configuration";
-    } else if (!options.socketFactory && !createNativeFinnhubWebSocketFactory()) {
-      this.disabledReason = "websocket_unavailable";
-    } else if ([...this.mappingsByInstrument.values()].some((mapping) => !this.entitlementByExchange.has(mapping.exchange))) {
-      this.disabledReason = "provider_coverage_unverified";
+    if (this.disabledReason === undefined) {
+      if (!configuration.enabled) this.disabledReason = "disabled";
+      else if (!configuration.token?.trim()) this.disabledReason = "missing_token";
+      else if (this.mappingsByInstrument.size === 0 || this.entitlementByExchange.size === 0) {
+        this.disabledReason = "provider_coverage_unverified";
+      } else if (this.mappingsByInstrument.size > this.maxSubscriptions) {
+        this.disabledReason = "invalid_configuration";
+      } else if (!options.socketFactory && !createNativeFinnhubWebSocketFactory()) {
+        this.disabledReason = "websocket_unavailable";
+      } else if ([...this.mappingsByInstrument.values()].some((mapping) => !this.entitlementByExchange.has(mapping.exchange))) {
+        this.disabledReason = "provider_coverage_unverified";
+      }
     }
     if (this.disabledReason) this.status = { state: "disabled", reason: this.disabledReason, attempt: 0 };
+
+    const mappedExchanges = new Set([...this.mappingsByInstrument.values()].map((mapping) => mapping.exchange));
+    const enabled = this.disabledReason === undefined && configuration.enabled;
+    this.capabilities = Object.freeze({
+      adapterImplementation: { quotes: false, candles: false, streaming: true },
+      credentialsConfigured: typeof configuration.token === "string" && configuration.token.trim().length > 0,
+      authenticationEvidence: "not_probed",
+      exchangeCoverage: {
+        nse: mappedExchanges.has("NSE") ? "unverified" : "unsupported",
+        bse: mappedExchanges.has("BSE") ? "unverified" : "unsupported",
+      },
+      mappingConfidence: this.mappingsByInstrument.size > 0 ? "explicit_but_unverified" : "unavailable",
+      timestampSemantics: enabled ? "unverified" : "unavailable",
+      timestampFreshness: enabled ? "not_attested" : "unavailable",
+      rateLimits: "unknown",
+      providerAvailability: enabled ? "configured" : "disabled",
+      entitlement: enabled
+        ? "operator_attested"
+        : (configuration.entitlements?.length ?? 0) > 0
+          ? "unverified"
+          : "not_configured",
+      quotes: "unsupported",
+      candles: "unsupported",
+      streaming: enabled ? "conditionally_available" : "unsupported",
+      nse: enabled && mappedExchanges.has("NSE") && this.entitlementByExchange.has("NSE")
+        ? "conditionally_available"
+        : "unsupported",
+      bse: enabled && mappedExchanges.has("BSE") && this.entitlementByExchange.has("BSE")
+        ? "conditionally_available"
+        : "unsupported",
+      instrumentMapping: this.mappingsByInstrument.size > 0
+        ? "explicit_per_instrument"
+        : "unavailable",
+      sourceTimestamp: enabled ? "provider_timestamp" : "unavailable",
+      marketDepth: "unsupported",
+    });
   }
 
   getStatus(): MarketDataStreamStatus {

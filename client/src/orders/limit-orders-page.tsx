@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
+import { useAuth } from "../auth/session-context";
 import {
   cancelOrder,
   createOrderIdempotencyKey,
@@ -14,6 +15,12 @@ import {
   type LimitOrder,
 } from "./limit-orders-api";
 import { formatInrFromPaise } from "../portfolio/portfolio-api";
+import { MarketOrderPanel } from "./market-order-panel";
+import {
+  clearOrderRetryKey,
+  getOrCreateOrderRetryKey,
+  isDefinitiveOrderRejection,
+} from "./order-retry-storage";
 
 function apiMessage(error: unknown): string {
   if (!(error instanceof LimitOrderApiError)) return "We couldn't complete the request. Please try again.";
@@ -35,6 +42,25 @@ function apiMessage(error: unknown): string {
 function displayPrice(order: LimitOrder): string {
   const price = order.orderType === "STOP_LOSS" ? order.stopPricePaise : order.limitPricePaise;
   return price === null ? "—" : formatInrFromPaise(price);
+}
+
+function monitoringLabel(order: LimitOrder): string | null {
+  if (
+    order.status !== "PENDING" ||
+    (order.orderType !== "LIMIT" && order.orderType !== "STOP_LOSS") ||
+    order.bracketRole !== null
+  ) return null;
+  switch (order.conditionalMonitoringStatus) {
+    case "worker_disabled": return "Automatic evaluation is disabled";
+    case "provider_unavailable": return "Market-data provider unavailable or unverified";
+    case "provider_disconnected": return "Provider disconnected; evaluation paused";
+    case "not_currently_subscribed": return "Not currently subscribed; not being evaluated automatically";
+    case "waiting_for_fresh_quote": return "Waiting for a fresh real-time quote";
+    case "fresh_data_available": return "Fresh event available; execution eligibility is checked again";
+    case "status_unavailable":
+    case "not_applicable":
+      return "Monitoring status unavailable; assume not monitored";
+  }
 }
 
 export function orderActionLabel(order: LimitOrder): string | null {
@@ -65,7 +91,10 @@ export function LimitOrderRows({
               {order.orderType}{order.bracketRole ? ` · ${order.bracketRole}` : ""}
               {order.bracketId !== null && <small className="limit-order-bracket-id">Bracket {order.bracketId.slice(-6)}</small>}
             </td><td>{order.quantity}</td><td>{displayPrice(order)}</td>
-            <td><span className={`limit-order-status limit-order-status-${order.status.toLowerCase()}`}>{order.status}{orderActionLabel(order) === "Inactive — cancel entry" ? " · INACTIVE" : ""}</span></td>
+            <td><span className={`limit-order-status limit-order-status-${order.status.toLowerCase()}`}>{order.status}{orderActionLabel(order) === "Inactive — cancel entry" ? " · INACTIVE" : ""}</span>
+              {order.status === "RECONCILIATION_REQUIRED" && <small className="limit-order-reconciliation-note">Reservation retained · server-side review required</small>}
+              {monitoringLabel(order) && <small className="limit-order-reconciliation-note">{monitoringLabel(order)}</small>}
+            </td>
             <td>{actionLabel === null
               ? <button className="limit-order-cancel" type="button" onClick={() => onCancel(order)} disabled={cancellingId !== null}>{cancellingId === order.id ? "Cancelling…" : "Cancel"}</button>
               : actionLabel}</td>
@@ -77,6 +106,7 @@ export function LimitOrderRows({
 }
 
 export function LimitOrdersPage() {
+  const { state: authState } = useAuth();
   const [orders, setOrders] = useState<LimitOrder[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -93,7 +123,6 @@ export function LimitOrdersPage() {
   const [takeProfitPrice, setTakeProfitPrice] = useState("");
   const [stopPrice, setStopPrice] = useState("");
   const [expiresAt, setExpiresAt] = useState("");
-  const retryKey = useRef<{ fingerprint: string; key: string } | null>(null);
   const submitting = useRef(false);
 
   const loadOrders = useCallback(async (): Promise<void> => {
@@ -153,13 +182,24 @@ export function LimitOrdersPage() {
         ? { orderType, exchange: instrument.exchange, symbol: instrument.symbol, side: "SELL" as const, quantity: parsedQuantity, stopPricePaise: pricePaise, ...(orderExpiry === undefined ? {} : { expiresAt: orderExpiry }) }
         : { orderType, exchange: instrument.exchange, symbol: instrument.symbol, side: "BUY" as const, quantity: parsedQuantity, entryLimitPricePaise: pricePaise, takeProfitPricePaise: takeProfitPaise!, stopPricePaise: stopPricePaise!, ...(orderExpiry === undefined ? {} : { expiresAt: orderExpiry }) };
     const fingerprint = JSON.stringify(request);
-    const key = retryKey.current?.fingerprint === fingerprint ? retryKey.current.key : createOrderIdempotencyKey();
-    retryKey.current = { fingerprint, key };
+    if (authState.status !== "authenticated") {
+      setFormError("Your session could not be verified. Sign in again before submitting an order.");
+      return;
+    }
+    const retryKey = await getOrCreateOrderRetryKey(
+      authState.user.id,
+      fingerprint,
+      createOrderIdempotencyKey,
+    );
+    if (retryKey.kind !== "ready") {
+      setFormError("The browser couldn't safely preserve and coordinate this order's retry key. No order was submitted; enable browser storage and cross-tab locking, then try again.");
+      return;
+    }
     submitting.current = true;
     setIsSubmitting(true);
     try {
       const result = request.orderType === "LIMIT"
-        ? await submitLimitOrder(request, key)
+        ? await submitLimitOrder(request, retryKey.key)
         : request.orderType === "STOP_LOSS"
           ? await submitStopLossOrder({
             exchange: request.exchange,
@@ -167,7 +207,7 @@ export function LimitOrdersPage() {
             quantity: request.quantity,
             stopPricePaise: request.stopPricePaise,
             ...(request.expiresAt === undefined ? {} : { expiresAt: request.expiresAt }),
-          }, key)
+          }, retryKey.key)
           : await submitBracketOrder({
             exchange: request.exchange,
             symbol: request.symbol,
@@ -176,29 +216,37 @@ export function LimitOrdersPage() {
             takeProfitPricePaise: request.takeProfitPricePaise,
             stopPricePaise: request.stopPricePaise,
             ...(request.expiresAt === undefined ? {} : { expiresAt: request.expiresAt }),
-          }, key);
-      retryKey.current = null;
+          }, retryKey.key);
+      const retryKeyCleared = clearOrderRetryKey(authState.user.id, fingerprint, retryKey.key);
+      const retryKeyWarning = retryKeyCleared
+        ? ""
+        : " The saved retry key could not be cleared; retrying the same details will retrieve this original order.";
       setNotice(orderType === "BRACKET"
         ? result.replayed
-          ? "Your original bracket is still on record; its two exits remain inactive."
-          : "Bracket created. Only the BUY entry is reserved; exit orders remain inactive. Entry execution, activation, and OCO are not available yet."
+          ? `Your original bracket is still on record; its two exits remain inactive.${retryKeyWarning}`
+          : `Bracket created. Only the BUY entry is reserved; exit orders remain inactive. Entry execution, activation, and OCO are not available yet.${retryKeyWarning}`
         : result.replayed
-          ? `Your original ${orderType === "LIMIT" ? "limit" : "stop-loss"} order is still on record.`
+          ? `Your original ${orderType === "LIMIT" ? "limit" : "stop-loss"} order is still on record.${retryKeyWarning}`
           : orderType === "LIMIT"
-            ? "Limit order submitted and reserved."
-            : "SELL stop-loss order submitted; shares are reserved. Its threshold will not be evaluated or executed automatically yet.");
-      setSymbol("");
-      setQuantity("");
-      setLimitPrice("");
-      setTakeProfitPrice("");
-      setStopPrice("");
-      setExpiresAt("");
+            ? `Limit order submitted and reserved.${retryKeyWarning}`
+            : `SELL stop-loss order submitted; shares are reserved. Its threshold will not be evaluated or executed automatically yet.${retryKeyWarning}`);
+      if (retryKeyCleared) {
+        setSymbol("");
+        setQuantity("");
+        setLimitPrice("");
+        setTakeProfitPrice("");
+        setStopPrice("");
+        setExpiresAt("");
+      }
       await loadOrders();
     } catch (error) {
-      if (error instanceof LimitOrderApiError && error.status > 0 && error.status < 500 && error.status !== 202) {
-        retryKey.current = null;
-      }
-      setFormError(apiMessage(error));
+      const retryKeyCleared = !(
+        error instanceof LimitOrderApiError &&
+        isDefinitiveOrderRejection(error.status, error.code)
+      ) || clearOrderRetryKey(authState.user.id, fingerprint, retryKey.key);
+      setFormError(retryKeyCleared
+        ? apiMessage(error)
+        : `${apiMessage(error)} The rejected order's saved retry key could not be cleared.`);
     } finally {
       submitting.current = false;
       setIsSubmitting(false);
@@ -232,6 +280,8 @@ export function LimitOrdersPage() {
 
       {(formError || loadError) && <p className="limit-orders-message limit-orders-error" role="alert">{formError || loadError}</p>}
       {notice && <p className="limit-orders-message limit-orders-success" role="status">{notice}</p>}
+
+      <MarketOrderPanel />
 
       <section className="limit-order-form-panel" aria-labelledby="new-limit-order-title">
         <h2 id="new-limit-order-title">Place an order</h2>
@@ -294,9 +344,9 @@ export function LimitOrdersPage() {
         <p className="limit-orders-disclaimer">{orderType === "LIMIT"
           ? "BUY limit orders reserve their maximum order value; SELL limit orders reserve shares. No live quote is required or implied."
           : orderType === "STOP_LOSS"
-            ? "The stop price is only a trigger threshold, not a guaranteed execution price. Automatic trigger evaluation and execution are not active. SELL orders reserve unreserved shares; BUY stop-loss orders are unsupported because their maximum market-style exposure cannot be bounded safely."
+            ? "The stop price is only a trigger threshold, not a guaranteed execution price. Standalone SELL stop-loss evaluation is conditional on the enabled background worker and verified market-data/session/transaction prerequisites; these are not currently established. SELL orders reserve unreserved shares; BUY stop-loss orders are unsupported because their maximum market-style exposure cannot be bounded safely."
             : "Only BUY-entry brackets are supported. The entry is a cash-reserved LIMIT order; take-profit and stop-loss children are linked but inactive and do not reserve shares. Parent-fill activation, trigger evaluation, OCO cancellation, fills, and partial fills are not implemented."}</p>
-        <p className="limit-orders-disclaimer">Stop prices are only trigger thresholds, not guaranteed execution prices. Automatic trigger evaluation and execution are not active; symbol syntax does not confirm exchange listing or eligibility.</p>
+        <p className="limit-orders-disclaimer">Standalone LIMIT and SELL STOP_LOSS evaluation depends on the worker, provider evidence, an authoritative exchange calendar, and MongoDB transactions. The worker is disabled by default and automatic processing is not guaranteed. Symbol syntax does not confirm exchange listing or eligibility.</p>
       </section>
 
       <section className="limit-order-list-panel" aria-labelledby="existing-orders-title">

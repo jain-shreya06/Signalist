@@ -6,6 +6,14 @@ export type Portfolio = {
   updatedAt: string;
 };
 
+export type PortfolioPosition = Readonly<{
+  exchange: "NSE" | "BSE";
+  symbol: string;
+  quantity: number;
+  reservedQuantity: number;
+  costBasisPaise: number;
+}>;
+
 export type PortfolioLoadResult =
   | { status: "loading" }
   | { status: "loaded"; portfolio: Portfolio }
@@ -14,6 +22,10 @@ export type PortfolioLoadResult =
   | { status: "network-error" }
   | { status: "invalid-response" }
   | { status: "session-error" };
+
+export type PortfolioPositionsLoadResult =
+  | { status: "loaded"; positions: readonly PortfolioPosition[] }
+  | Exclude<PortfolioLoadResult, { status: "loaded"; portfolio: Portfolio } | { status: "loading" }>;
 
 export const INITIAL_PORTFOLIO_LOAD_STATE: PortfolioLoadResult = { status: "loading" };
 
@@ -46,6 +58,31 @@ export function parsePortfolio(value: unknown): Portfolio | null {
   return { availableCashPaise, reservedCashPaise, lastResetAt, createdAt, updatedAt };
 }
 
+export function parsePortfolioPositions(value: unknown): readonly PortfolioPosition[] | null {
+  if (!isRecord(value) || !Array.isArray(value.positions)) return null;
+  const positions: PortfolioPosition[] = [];
+  for (const item of value.positions) {
+    if (!isRecord(item)) return null;
+    const { exchange, symbol, quantity, reservedQuantity, costBasisPaise } = item;
+    if (
+      (exchange !== "NSE" && exchange !== "BSE") ||
+      typeof symbol !== "string" || !/^[A-Z0-9][A-Z0-9.&-]{0,29}$/.test(symbol) ||
+      typeof quantity !== "number" || !Number.isSafeInteger(quantity) || quantity <= 0 ||
+      typeof reservedQuantity !== "number" || !Number.isSafeInteger(reservedQuantity) || reservedQuantity < 0 ||
+      reservedQuantity > quantity ||
+      typeof costBasisPaise !== "number" || !Number.isSafeInteger(costBasisPaise) || costBasisPaise < 0
+    ) return null;
+    positions.push({
+      exchange,
+      symbol,
+      quantity,
+      reservedQuantity,
+      costBasisPaise,
+    });
+  }
+  return positions;
+}
+
 export async function fetchPortfolio(
   fetcher: typeof fetch = fetch,
 ): Promise<PortfolioLoadResult> {
@@ -73,6 +110,35 @@ export async function fetchPortfolio(
 
   const portfolio = parsePortfolio(payload);
   return portfolio ? { status: "loaded", portfolio } : { status: "invalid-response" };
+}
+
+export async function fetchPortfolioPositions(
+  fetcher: typeof fetch = fetch,
+): Promise<PortfolioPositionsLoadResult> {
+  let response: Response;
+  try {
+    response = await fetcher("/api/portfolio/positions", {
+      credentials: "include",
+      cache: "no-store",
+      headers: { accept: "application/json" },
+    });
+  } catch {
+    return { status: "network-error" };
+  }
+
+  if (response.status === 401) return { status: "unauthenticated" };
+  if (response.status === 503) return { status: "unavailable" };
+  if (!response.ok) return { status: "invalid-response" };
+
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch {
+    return { status: "invalid-response" };
+  }
+
+  const positions = parsePortfolioPositions(payload);
+  return positions ? { status: "loaded", positions } : { status: "invalid-response" };
 }
 
 export function createPortfolioLoader(fetcher: typeof fetch = fetch) {

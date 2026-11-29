@@ -12,7 +12,7 @@ The targeted pre-change inspection found no notification model, persistence serv
 | Source-event deduplication | MISSING | Complete |
 | Safe lifecycle integrations | MISSING | Complete for the event set below |
 | Frontend list, unread badge, and read controls | MISSING | Complete |
-| Socket.IO/live delivery | OUT OF SCOPE | Not implemented |
+| Socket.IO/live delivery | OUT OF SCOPE in original Task 12 | Persisted notification events now use the existing best-effort Socket.IO publisher; HTTP remains the recovery path. No browser push is implemented. |
 
 No pre-existing Task 12 implementation was replaced. Existing Tasks 5, 7, 8, 9, 11, and 13 were preserved; lifecycle integration changes are narrowly confined to their existing transactional services.
 
@@ -57,11 +57,11 @@ Event writes use the same MongoDB `ClientSession` and transaction as their sourc
 - **Price alerts:** the existing owner/instrument/status/revision-checked ACTIVE-to-TRIGGERED compare-and-set and its notification share a transaction. The notice uses the persisted actual trigger price and provider observation timestamp. Alert creation, disable, cancellation, nonmatching evaluation, or a failed compare-and-set produces no trigger notice.
 - **Partial fills:** unsupported by the current trading domain and therefore do not produce partial-fill notifications.
 
-Task 11's evaluation boundary remains disconnected from incoming market events. No worker, timer, polling, Socket.IO, WebSocket, Redis, or push notification was introduced. Until the later real-time integration invokes the validated boundary, no automatic price-alert trigger notices are produced.
+Task 10 connects accepted normalized market events to bounded persistent price-alert evaluation jobs. The worker's genuine trigger path uses the existing trigger/notification transaction, so automatic alert-trigger notifications are integrated in source. This remains conditional: the worker is disabled by default, market-data coverage and entitlement are unverified, and the default exchange calendar fails closed. Socket.IO delivery is best-effort and not operationally verified. Redis and browser push are not used.
 
 ## Frontend
 
-`/app/notifications` provides a paginated list, all/read/unread filter, persisted unread count, refresh/retry, empty/loading/error states, read/unread distinction, mark-one and mark-all actions, and related links to order history or price alerts. Read timestamps are taken from the API response. A navigation badge fetches the persisted unread count on authenticated app load and updates after successful read actions. Fetching the list does not mark records read. The page explicitly says live delivery is not enabled; it does not display a live-delivery claim.
+`/app/notifications` provides a paginated list, all/read/unread filter, persisted unread count, refresh/retry, empty/loading/error states, read/unread distinction, mark-one and mark-all actions, and related links to order history or price alerts. Read timestamps are taken from the API response. A navigation badge fetches the persisted unread count on authenticated app load and updates after successful read actions. Fetching the list does not mark records read. Connected sessions refresh history when a persisted notification changes; HTTP remains the recovery source.
 
 ## Indexes
 
@@ -84,3 +84,5 @@ Newly run during this continuation:
 - `git diff --check`: passed; Git emitted only LF-to-CRLF working-copy warnings.
 
 These are test-fixture and local build results. No MongoDB replica-set transaction or deployed index creation was verified; no production database, live market provider, real-time delivery, or production-readiness claim is involved. The Vite build emitted a non-blocking Node `module.register()` deprecation warning.
+
+The verification results above are historical. No tests, builds, typechecks, lint, or runtime verification were run for the current remediation; project-wide testing remains deferred.
